@@ -3,6 +3,7 @@ import crypto from 'crypto'
 import type { Firestore } from 'firebase-admin/firestore'
 import { getAdminFirestore } from './admin'
 import { getCached, invalidateCache } from '../cache'
+import { bumpSyncState, ensureScopeFresh } from './syncCoordinator'
 
 // ==============================================================================
 // Loyalty & Rewards persistence (Firestore, Admin SDK, server-only).
@@ -214,6 +215,7 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
 }
 
 export async function getLoyaltyConfig(): Promise<LoyaltyConfig> {
+  await ensureScopeFresh('loyalty', ['loyalty:config', 'loyalty:rewards']).catch(() => {})
   return getCached('loyalty:config', 60 * 60 * 1000, async () => {
     const snap = await getDb().doc('restaurant/loyalty').get()
     return normalizeConfig(snap.exists ? (snap.data() as Partial<LoyaltyConfig>) : undefined)
@@ -231,6 +233,7 @@ export async function saveLoyaltyConfig(data: Partial<LoyaltyConfig>): Promise<L
   if (data.refundPolicy !== undefined) clean.refundPolicy = data.refundPolicy
   await getDb().doc('restaurant/loyalty').set(clean, { merge: true })
   invalidateCache('loyalty:config')
+  bumpSyncState('loyalty').catch(() => {})
   return getLoyaltyConfigImmediate()
 }
 
@@ -1361,6 +1364,7 @@ export interface RewardWithEligibility extends Reward {
 }
 
 export async function listRewards(): Promise<Reward[]> {
+  await ensureScopeFresh('loyalty', ['loyalty:config', 'loyalty:rewards']).catch(() => {})
   return getCached('loyalty:rewards', 15 * 60 * 1000, async () => {
     const snap = await getDb().collection('rewards').get()
     const list = snap.docs.map((d) => ({ ...(d.data() as Reward), id: ((d.data() as Reward).id as string | undefined) ?? d.id }))
@@ -1432,6 +1436,7 @@ export async function upsertReward(data: {
     const updates = stripUndefined(rawUpdates)
     await db.doc(`rewards/${data.id}`).update(updates)
     invalidateCache('loyalty:rewards')
+    bumpSyncState('loyalty').catch(() => {})
     const snap = await db.doc(`rewards/${data.id}`).get()
     return { ...(snap.data() as Reward), id: snap.id }
   }
@@ -1459,12 +1464,14 @@ export async function upsertReward(data: {
   }
   await ref.set(stripUndefined(reward as unknown as Record<string, unknown>))
   invalidateCache('loyalty:rewards')
+  bumpSyncState('loyalty').catch(() => {})
   return reward
 }
 
 export async function setRewardActive(id: string, active: boolean): Promise<void> {
   await getDb().doc(`rewards/${id}`).update({ active, updatedAt: serverNow() })
   invalidateCache('loyalty:rewards')
+  bumpSyncState('loyalty').catch(() => {})
 }
 
 // Admin: customers, redemptions, analytics

@@ -70,8 +70,10 @@ export interface RestaurantSettings {
 }
 
 import { getCached, invalidateCache } from '../cache'
+import { bumpSyncState, ensureScopeFresh } from './syncCoordinator'
 
 export async function getRestaurantSettings(): Promise<RestaurantSettings | null> {
+  await ensureScopeFresh('settings', ['settings:restaurant', 'public:order_menu:']).catch(() => {})
   return getCached('settings:restaurant', 60 * 60 * 1000, async () => {
     const docRef = getDb().doc('restaurant/settings')
     const snapshot = await docRef.get()
@@ -83,12 +85,16 @@ export async function getRestaurantSettings(): Promise<RestaurantSettings | null
 export async function saveRestaurantSettings(settings: Omit<RestaurantSettings, 'id' | 'createdAt' | 'updatedAt'>): Promise<void> {
   const docRef = getDb().doc('restaurant/settings')
   const now = new Date().toISOString()
+  const existing = await docRef.get().catch(() => null)
+  const createdAt = existing?.exists ? ((existing.data()?.createdAt as string) || now) : now
   await docRef.set(stripUndefined({
     ...settings,
-    createdAt: now,
+    createdAt,
     updatedAt: now,
   }), { merge: true })
   invalidateCache('settings:restaurant')
+  invalidateCache('public:order_menu:')
+  bumpSyncState('settings').catch(() => {})
 }
 
 // ==============================================================================
@@ -106,6 +112,7 @@ export interface Campaign {
 }
 
 export async function getCampaigns(): Promise<Campaign[]> {
+  await ensureScopeFresh('campaigns', ['campaigns:all', 'campaign']).catch(() => {})
   return getCached('campaigns:all', 60 * 60 * 1000, async () => {
     const snapshot = await getDb().collection('campaigns').orderBy('createdAt', 'desc').get()
     return snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as Campaign)
@@ -113,6 +120,7 @@ export async function getCampaigns(): Promise<Campaign[]> {
 }
 
 export async function getCampaignBySlug(slug: string): Promise<Campaign | null> {
+  await ensureScopeFresh('campaigns', ['campaigns:all', 'campaign']).catch(() => {})
   return getCached(`campaign:${slug}`, 60 * 60 * 1000, async () => {
     const snapshot = await getDb().collection('campaigns').where('slug', '==', slug).limit(1).get()
     if (snapshot.empty) return null
@@ -133,6 +141,8 @@ export async function createCampaign(data: { name: string; slug: string; active?
   }
   await docRef.set(campaign)
   invalidateCache(`campaign:${data.slug}`)
+  invalidateCache('campaigns:all')
+  bumpSyncState('campaigns').catch(() => {})
   return { id: docRef.id, ...campaign }
 }
 
@@ -143,12 +153,16 @@ export async function updateCampaign(id: string, data: Partial<Pick<Campaign, 'n
     updatedAt: new Date().toISOString(),
   })
   invalidateCache('campaign')
+  invalidateCache('campaigns:all')
+  bumpSyncState('campaigns').catch(() => {})
 }
 
 export async function deleteCampaign(id: string): Promise<void> {
   const docRef = getDb().doc(`campaigns/${id}`)
   await docRef.delete()
   invalidateCache('campaign')
+  invalidateCache('campaigns:all')
+  bumpSyncState('campaigns').catch(() => {})
 }
 
 // ==============================================================================
@@ -164,6 +178,7 @@ export interface MenuItem {
 }
 
 export async function getMenuItems(): Promise<MenuItem[]> {
+  await ensureScopeFresh('menu', ['menu_items:all']).catch(() => {})
   return getCached('menu_items:all', 60 * 60 * 1000, async () => {
     const snapshot = await getDb().collection('menuItems').orderBy('position', 'asc').get()
     return snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as MenuItem)
@@ -181,6 +196,7 @@ export async function createMenuItem(data: { name: Record<string, string>; posit
   }
   await docRef.set(item)
   invalidateCache('menu_items:all')
+  bumpSyncState('menu').catch(() => {})
   return { id: docRef.id, ...item }
 }
 
@@ -188,12 +204,14 @@ export async function updateMenuItem(id: string, data: Partial<Pick<MenuItem, 'n
   const docRef = getDb().doc(`menuItems/${id}`)
   await docRef.update(data)
   invalidateCache('menu_items:all')
+  bumpSyncState('menu').catch(() => {})
 }
 
 export async function deleteMenuItem(id: string): Promise<void> {
   const docRef = getDb().doc(`menuItems/${id}`)
   await docRef.delete()
   invalidateCache('menu_items:all')
+  bumpSyncState('menu').catch(() => {})
 }
 
 // ==============================================================================

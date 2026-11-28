@@ -3666,17 +3666,18 @@ const PmZaikaCrest = () => (
 );
 
 function mapCategoryToMenuGroup(categoryName?: string | null): string {
-  const c = (categoryName || '').toUpperCase();
+  const c = (categoryName || '').trim().toUpperCase();
+  if (!c) return 'CHEF SPECIALS';
   if (c.includes('SOUP')) return 'SOUP';
-  if (c.includes('BIRYANI') || c.includes('RICE')) return 'BIRYANI & RICE';
-  if (c.includes('ROTI') || c.includes('NAAN') || c.includes('BREAD')) return 'BREADS & NAAN';
+  if (c.includes('BIRYANI') || c.includes('RICE') || c.includes('PULAO')) return 'BIRYANI & RICE';
+  if (c.includes('ROTI') || c.includes('NAAN') || c.includes('BREAD') || c.includes('KULCHA') || c.includes('PARATHA')) return 'BREADS & NAAN';
   if (c.includes('TANDOOR') || c.includes('KEBAB') || c.includes('KABAB')) return 'TANDOOR & KEBABS';
   if (c.includes('STARTER')) return 'STARTERS';
   if (c.includes('NON VEG CURRY')) return 'CURRIES (NON-VEG)';
   if (c.includes('VEG CURRY') || c.includes('DAAL') || c.includes('DAL')) return 'CURRIES & DAL (VEG)';
   if (c.includes('NOODLE') || c.includes('CHINESE') || c.includes('ROLL')) return 'CHINESE & ROLLS';
   if (c.includes('MEHMAN') || c.includes('PARTY')) return 'MEHMAN NAWAZI PARTY PACKS';
-  return 'CURRIES (NON-VEG)';
+  return c;
 }
 
 function normMenuName(s?: string | null): string {
@@ -3755,7 +3756,11 @@ function mergeLiveCatalogItems(
     }
 
     const mappedVeg =
-      r.veg === 'veg' ? true : r.veg === 'nonveg' ? false : (local?.veg ?? true);
+      r.veg === 'veg'
+        ? true
+        : (r.veg === 'nonveg' || r.veg === 'egg')
+          ? false
+          : (local?.veg ?? true);
 
     const item = {
       id: local?.id || r.id,
@@ -4086,8 +4091,8 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
               selections.push({ groupId: 'portion', optionId: 'half' });
             }
             return {
-              key: c.key || `${c.dish.id}__${c.portion || 'Full'}`,
-              itemId: c.dish.id,
+              key: c.key || `${c.dish.firestoreId || c.dish.id}__${c.portion || 'Full'}`,
+              itemId: c.dish.firestoreId || c.dish.id,
               quantity: c.qty,
               selections,
             };
@@ -4305,13 +4310,25 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
   const [phoneCopied, setPhoneCopied] = useState(false);
 
   // Progressive scroll rendering: load subsequent sections as user scrolls down
+  const activeMenuGroups = useMemo(() => {
+    const known = new Set(MENU_GROUPS);
+    const extra: string[] = [];
+    for (const d of liveMenuItems) {
+      if (d.menuGroup && !known.has(d.menuGroup)) {
+        known.add(d.menuGroup);
+        extra.push(d.menuGroup);
+      }
+    }
+    return [...MENU_GROUPS, ...extra];
+  }, [liveMenuItems]);
+
   const handleMainScroll = (e) => {
     if (activeTab !== 'menu') return;
     const el = e.currentTarget;
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 650) {
       setVisibleGroupCount((prev) => {
-        if (prev < MENU_GROUPS.length) {
-          return Math.min(prev + 2, MENU_GROUPS.length);
+        if (prev < activeMenuGroups.length) {
+          return Math.min(prev + 2, activeMenuGroups.length);
         }
         return prev;
       });
@@ -4329,8 +4346,8 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
         const entry = entries[0];
         if (entry && entry.isIntersecting) {
           setVisibleGroupCount((prev) => {
-            if (prev < MENU_GROUPS.length) {
-              return Math.min(prev + 2, MENU_GROUPS.length);
+            if (prev < activeMenuGroups.length) {
+              return Math.min(prev + 2, activeMenuGroups.length);
             }
             return prev;
           });
@@ -4345,7 +4362,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [activeTab, visibleGroupCount]);
+  }, [activeTab, visibleGroupCount, activeMenuGroups.length]);
 
   // --- HELPER: FILTERING ---
   const activeFilterCount =
@@ -4395,13 +4412,13 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
 
   const menuGroupedDishes = useMemo(() => {
     const groups: Record<string, typeof MENU_ITEMS> = {};
-    MENU_GROUPS.forEach((grp) => {
+    activeMenuGroups.forEach((grp) => {
       groups[grp] = liveMenuItems.filter(
         (d) => d.menuGroup === grp && matchesFilters(d, true)
       );
     });
     return groups;
-  }, [liveMenuItems, searchQuery, selectedCategory, vegOnly, nonVegOnly, under250, bestsellersOnly, ratings45Only]);
+  }, [activeMenuGroups, liveMenuItems, searchQuery, selectedCategory, vegOnly, nonVegOnly, under250, bestsellersOnly, ratings45Only]);
 
   const totalMenuResults = useMemo(
     () => Object.values(menuGroupedDishes).reduce((acc, arr) => acc + arr.length, 0),
@@ -4410,10 +4427,10 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
 
   // Progressive Scroll rendering bounds: expand all during search, category selection, or dietary filtering
   const isFilteredOrSearching = Boolean(searchQuery.trim()) || selectedCategory !== 'All' || activeFilterCount > 0;
-  const effectiveVisibleCount = isFilteredOrSearching ? MENU_GROUPS.length : visibleGroupCount;
+  const effectiveVisibleCount = isFilteredOrSearching ? activeMenuGroups.length : visibleGroupCount;
   const displayedMenuGroups = useMemo(
-    () => MENU_GROUPS.slice(0, effectiveVisibleCount),
-    [effectiveVisibleCount]
+    () => activeMenuGroups.slice(0, effectiveVisibleCount),
+    [activeMenuGroups, effectiveVisibleCount]
   );
 
   // --- HELPER: CART OPERATIONS ---
@@ -5404,7 +5421,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                 })}
 
                 {/* Progressive Scroll Loading Sentinel */}
-                {effectiveVisibleCount < MENU_GROUPS.length && !isFilteredOrSearching && (
+                {effectiveVisibleCount < activeMenuGroups.length && !isFilteredOrSearching && (
                   <div
                     ref={sentinelRef}
                     className="pt-4 pb-8 flex flex-col items-center justify-center gap-2.5"
@@ -5412,12 +5429,12 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                     <div className="flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#140b20] border border-[#2b1942] shadow-sm">
                       <div className="w-3.5 h-3.5 border-2 border-[#f59e0b] border-t-transparent rounded-full animate-spin shrink-0" />
                       <span className="text-[11.5px] font-bold text-[#cfc5db] tracking-wide">
-                        Revealing royal sections ({effectiveVisibleCount} of {MENU_GROUPS.length})
+                        Revealing royal sections ({effectiveVisibleCount} of {activeMenuGroups.length})
                       </span>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setVisibleGroupCount(MENU_GROUPS.length)}
+                      onClick={() => setVisibleGroupCount(activeMenuGroups.length)}
                       className="text-[11px] font-bold text-[#f59e0b] hover:text-[#fbbf24] underline cursor-pointer"
                     >
                       Load all sections now
@@ -5426,7 +5443,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                 )}
 
                 {/* End of Menu Marker */}
-                {effectiveVisibleCount >= MENU_GROUPS.length && totalMenuResults > 0 && !isFilteredOrSearching && (
+                {effectiveVisibleCount >= activeMenuGroups.length && totalMenuResults > 0 && !isFilteredOrSearching && (
                   <div className="pt-6 pb-8 text-center space-y-1 opacity-75">
                     <p className="text-[11.5px] font-extrabold uppercase tracking-[0.16em] text-[#f59e0b]">
                       ◈ End of PM Zaika Royal Menu ◈
@@ -7119,14 +7136,14 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
               </div>
 
               <div className="overflow-y-auto no-scrollbar py-3 space-y-2 mt-2">
-                {MENU_GROUPS.map((grp) => {
+                {activeMenuGroups.map((grp) => {
                   const count = (menuGroupedDishes[grp] || []).length;
                   return (
                     <button
                       key={grp}
                       type="button"
                       onClick={() => {
-                        setVisibleGroupCount(MENU_GROUPS.length);
+                        setVisibleGroupCount(activeMenuGroups.length);
                         setCategoryDrawerOpen(false);
                         setTimeout(() => {
                           const el = document.getElementById(

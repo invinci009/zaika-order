@@ -252,11 +252,13 @@ export default function CheckoutPage() {
   }, [slug, token, tableParam, loginCustomer])
 
   const menuById = useMemo(() => new Map(menu.map((m) => [m.id, m])), [menu])
+  const toSlug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  const menuBySlug = useMemo(() => new Map(menu.map((m) => [toSlug(m.name), m])), [menu])
 
   const preview = useMemo(() => {
     const lines = cart
       .map((l) => {
-        const item = menuById.get(l.itemId)
+        const item = menuById.get(l.itemId) || menuBySlug.get(toSlug(l.itemId))
         if (!item) return null
         const optTotal = l.selections.reduce((s, sel) => {
           const g = item.options.find((g) => g.id === sel.groupId)
@@ -269,7 +271,7 @@ export default function CheckoutPage() {
     const subtotal = lines.reduce((s, l) => s + l.lineTotal, 0)
     const tax = Math.round((subtotal * taxRateBps) / 10000)
     return { lines, subtotal, tax, charge: chargePaise, total: subtotal + tax + chargePaise }
-  }, [cart, menuById, taxRateBps, chargePaise])
+  }, [cart, menuById, menuBySlug, taxRateBps, chargePaise])
 
   // Refresh reward eligibility when the loyalty session or cart subtotal changes.
   useEffect(() => {

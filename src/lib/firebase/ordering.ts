@@ -2,6 +2,7 @@ import 'server-only'
 import { FieldValue, type Firestore } from 'firebase-admin/firestore'
 import { getAdminFirestore } from './admin'
 import { getCached, invalidateCache } from '../cache'
+import { bumpSyncState, ensureScopeFresh, getSyncState } from './syncCoordinator'
 import { sendMobileOrderAlarm } from '../server/pushNotifier'
 import { emitOrderStatusChange } from '../server/orderEvents'
 
@@ -27,6 +28,14 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
 
 const RESTAURANT_ID = 'default'
 const serverNow = () => new Date().toISOString()
+const ORDER_MENU_CACHE_PREFIXES = [
+  'order:menu_items',
+  'order:menu_items_count',
+  'order:categories',
+  'order:config',
+  'tables:all',
+  'public:order_menu:',
+]
 
 function invalidateCatalogCache(prefix: string): void {
   invalidateCache(prefix)
@@ -482,7 +491,7 @@ export async function upsertOrderMenuItem(data: {
   id?: string
   categoryId?: string | null
   name: string
-  description?: string
+  description?: string | null
   imageUrl?: string | null
   pricePaise: number
   available?: boolean
@@ -499,7 +508,7 @@ export async function upsertOrderMenuItem(data: {
       stripUndefined({
         categoryId: data.categoryId,
         name: data.name,
-        description: data.description,
+        description: data.description === null ? '' : data.description,
         imageUrl: data.imageUrl,
         pricePaise: data.pricePaise,
         available: data.available,
@@ -663,105 +672,10 @@ const activeOrdersCache: ActiveOrdersCacheState = (globalThis.__rp_activeOrdersC
 })
 
 /**
- * Lightweight sync version coordinator in Firestore (counters/syncState).
- * Allows any serverless instance to coordinate with at most 1 shared read per 10s
- * instead of scanning entire orders/serviceRequests/menu collections.
+ * Coordinate menu/catalog freshness across all serverless lambdas via counters/syncState.
  */
-interface SyncStateSnapshot {
-  ordersUpdatedAt: number
-  serviceRequestsUpdatedAt: number
-  menuUpdatedAt: number
-  menuSyncedAt: number
-  fetchedAt: number
-  inFlight: Promise<{ ordersUpdatedAt: number; serviceRequestsUpdatedAt: number; menuUpdatedAt: number }> | null
-}
-
-declare global {
-  var __rp_syncStateCache: SyncStateSnapshot | undefined
-}
-
-const syncStateCache: SyncStateSnapshot = (globalThis.__rp_syncStateCache ??= {
-  ordersUpdatedAt: 0,
-  serviceRequestsUpdatedAt: 0,
-  menuUpdatedAt: 0,
-  menuSyncedAt: 0,
-  fetchedAt: 0,
-  inFlight: null,
-})
-
-async function getSyncState(): Promise<{ ordersUpdatedAt: number; serviceRequestsUpdatedAt: number; menuUpdatedAt: number }> {
-  const now = Date.now()
-  if (syncStateCache.fetchedAt > 0 && now - syncStateCache.fetchedAt < 10_000) {
-    return {
-      ordersUpdatedAt: syncStateCache.ordersUpdatedAt,
-      serviceRequestsUpdatedAt: syncStateCache.serviceRequestsUpdatedAt,
-      menuUpdatedAt: syncStateCache.menuUpdatedAt,
-    }
-  }
-  if (syncStateCache.inFlight) {
-    return syncStateCache.inFlight
-  }
-  const p = (async () => {
-    try {
-      const syncSnap = await getDb().doc('counters/syncState').get()
-      const data = syncSnap.exists ? syncSnap.data() : undefined
-      const ordersUpdatedAt = (data?.ordersUpdatedAt as number) || 0
-      const serviceRequestsUpdatedAt = (data?.serviceRequestsUpdatedAt as number) || 0
-      const menuUpdatedAt = (data?.menuUpdatedAt as number) || 0
-      syncStateCache.ordersUpdatedAt = ordersUpdatedAt
-      syncStateCache.serviceRequestsUpdatedAt = serviceRequestsUpdatedAt
-      syncStateCache.menuUpdatedAt = menuUpdatedAt
-      syncStateCache.fetchedAt = Date.now()
-      return { ordersUpdatedAt, serviceRequestsUpdatedAt, menuUpdatedAt }
-    } finally {
-      syncStateCache.inFlight = null
-    }
-  })()
-  syncStateCache.inFlight = p
-  return p
-}
-
 export async function ensureMenuCachesFresh(): Promise<void> {
-  const sync = await getSyncState()
-  if (sync.menuUpdatedAt > syncStateCache.menuSyncedAt) {
-    syncStateCache.menuSyncedAt = sync.menuUpdatedAt
-    invalidateCache('order:menu_items')
-    invalidateCache('order:menu_items_count')
-    invalidateCache('order:categories')
-    invalidateCache('order:config')
-    invalidateCache('tables:all')
-    invalidateCache('public:order_menu:')
-  }
-}
-
-async function bumpSyncState(scope: 'orders' | 'serviceRequests' | 'menu'): Promise<void> {
-  try {
-    const db = getDb()
-    const now = Date.now()
-    const field =
-      scope === 'orders'
-        ? 'ordersUpdatedAt'
-        : scope === 'serviceRequests'
-          ? 'serviceRequestsUpdatedAt'
-          : 'menuUpdatedAt'
-    if (scope === 'orders') syncStateCache.ordersUpdatedAt = now
-    else if (scope === 'serviceRequests') syncStateCache.serviceRequestsUpdatedAt = now
-    else {
-      syncStateCache.menuUpdatedAt = now
-      syncStateCache.menuSyncedAt = now
-    }
-    syncStateCache.fetchedAt = now
-    await db.doc('counters/syncState').set(
-      {
-        [field]: now,
-        [`${scope}Version`]: FieldValue.increment(1),
-        lastUpdatedAt: now,
-      },
-      { merge: true }
-    )
-  } catch {
-    // Non-critical background sync
-  }
+  await ensureScopeFresh('menu', ORDER_MENU_CACHE_PREFIXES)
 }
 
 export function computeOrdersEtag(list: Order[]): string {
@@ -871,6 +785,7 @@ export function getActiveOrdersEtag(): string {
 }
 
 export async function getOrders(limit = 100): Promise<Order[]> {
+  await ensureScopeFresh('orders', ['orders:', 'ord:', 'order:reports:']).catch(() => {})
   return getCached(`orders:list:${limit}`, 60 * 1000, async () => {
     const snap = await getDb().collection('orders').orderBy('createdAt', 'desc').limit(limit).get()
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Order)
@@ -950,6 +865,7 @@ export async function getActiveOrders(limit = 50, forceFresh = false): Promise<O
 
 /** Query orders by specific fulfilment status (e.g. SERVED, CANCELLED) with caching. */
 export async function getOrdersByFulfilment(status: FulfilmentStatus, limit = 50): Promise<Order[]> {
+  await ensureScopeFresh('orders', ['orders:', 'ord:', 'order:reports:']).catch(() => {})
   return getCached(`orders:fulfilment:${status}:${limit}`, 60 * 1000, async () => {
     const snap = await getDb()
       .collection('orders')

@@ -215,6 +215,25 @@ export default function SpecialMenuPage() {
   const [showQR, setShowQR] = useState(false)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [addedKey, setAddedKey] = useState<string | null>(null)
+  const [liveItemsById, setLiveItemsById] = useState<
+    Record<string, { id: string; name: string; pricePaise: number; available: boolean; description?: string | null; veg?: string }>
+  >({})
+
+  // Sync live special/regular item prices, names & sold-out flags from Firestore catalog
+  useEffect(() => {
+    fetch(`/api/public/order-menu?slug=${encodeURIComponent(slug)}`, { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = await res.json().catch(() => ({}))
+        if (!Array.isArray(data.items)) return
+        const byId: Record<string, { id: string; name: string; pricePaise: number; available: boolean; description?: string | null; veg?: string }> = {}
+        for (const it of data.items) {
+          if (it?.id) byId[it.id] = it
+        }
+        setLiveItemsById(byId)
+      })
+      .catch(() => {})
+  }, [slug])
 
   // Resolve session table
   useEffect(() => {
@@ -272,14 +291,17 @@ export default function SpecialMenuPage() {
     updateCart(cart.filter((l) => l.key !== key))
   }
 
-  // Cart counts & totals
+  // Cart counts & totals (prefer live Firestore price/name when available)
   const cartCount = cart.reduce((sum, l) => sum + l.quantity, 0)
   const cartEstimate = cart.reduce((sum, l) => {
+    const live = liveItemsById[l.itemId]
+    if (live) {
+      return sum + live.pricePaise * l.quantity
+    }
     const specialDef = ALL_SPECIAL_ITEMS_MAP.get(l.itemId)
     if (specialDef) {
       return sum + specialDef.pricePaise * l.quantity
     }
-    // If cart has regular items, fallback estimate
     return sum + 20000 * l.quantity
   }, 0)
 
@@ -469,6 +491,11 @@ export default function SpecialMenuPage() {
 
           <div className="space-y-2.5">
             {PARTY_PACK_ITEMS.map((item) => {
+              const live = liveItemsById[item.id]
+              const displayName = live?.name || item.name
+              const displayPriceFormatted = live ? formatPaise(live.pricePaise) : item.priceFormatted
+              const displayDesc = live?.description || item.description
+              const soldOut = live ? live.available === false : false
               const qty = getItemQty(item.id)
               const isAdded = addedKey === cartLineKey(item.id, [])
 
@@ -496,23 +523,27 @@ export default function SpecialMenuPage() {
                     </span>
                     <div className="min-w-0">
                       <p className="font-heading font-bold text-sm text-stone-900 truncate">
-                        {item.name}
+                        {displayName}
                       </p>
                       <p className="text-[11px] text-stone-500 font-medium">
-                        {item.quantity} • {item.description}
+                        {item.quantity} • {displayDesc}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-3 shrink-0">
                     <span className="font-heading font-black text-sm text-emerald-800">
-                      {item.priceFormatted}
+                      {displayPriceFormatted}
                     </span>
 
-                    {qty === 0 ? (
+                    {soldOut ? (
+                      <span className="px-2.5 py-1 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 text-[10px] font-bold uppercase">
+                        Sold Out
+                      </span>
+                    ) : qty === 0 ? (
                       <button
                         type="button"
-                        onClick={() => handleAddItem(item.id, item.name)}
+                        onClick={() => handleAddItem(item.id, displayName)}
                         className={`px-3.5 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer shadow-xs active:scale-95 flex items-center gap-1 ${
                           isAdded
                             ? 'bg-emerald-600 text-white scale-105'
@@ -598,6 +629,9 @@ export default function SpecialMenuPage() {
 
                 <div className="space-y-2.5">
                   {group.items.map((opt) => {
+                    const live = liveItemsById[opt.id]
+                    const displayPriceFormatted = live ? formatPaise(live.pricePaise) : opt.priceFormatted
+                    const soldOut = live ? live.available === false : false
                     const optQty = getItemQty(opt.id)
 
                     return (
@@ -621,10 +655,14 @@ export default function SpecialMenuPage() {
 
                         <div className="flex items-center gap-2.5 shrink-0">
                           <span className="font-heading font-black text-sm text-emerald-800">
-                            {opt.priceFormatted}
+                            {displayPriceFormatted}
                           </span>
 
-                          {optQty === 0 ? (
+                          {soldOut ? (
+                            <span className="px-2 py-1 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 text-[10px] font-bold uppercase">
+                              Sold Out
+                            </span>
+                          ) : optQty === 0 ? (
                             <button
                               type="button"
                               onClick={() => handleAddItem(opt.id, `${group.category} (${opt.serves})`)}
@@ -755,9 +793,10 @@ export default function SpecialMenuPage() {
 
             <div className="space-y-2.5 divide-y divide-stone-100">
               {cart.map((line) => {
+                const live = liveItemsById[line.itemId]
                 const specialDef = ALL_SPECIAL_ITEMS_MAP.get(line.itemId)
-                const itemName = specialDef ? specialDef.name : line.itemId
-                const unitPrice = specialDef ? specialDef.pricePaise : 20000
+                const itemName = live?.name || (specialDef ? specialDef.name : line.itemId)
+                const unitPrice = live ? live.pricePaise : specialDef ? specialDef.pricePaise : 20000
                 const lineTotal = unitPrice * line.quantity
 
                 return (

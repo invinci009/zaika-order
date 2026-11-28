@@ -7,7 +7,10 @@ export async function GET(request: NextRequest) {
   const user = await getSessionFromRequest(request)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   try {
-    return NextResponse.json(await getOrderMenuCategories(), { status: 200 })
+    return NextResponse.json(await getOrderMenuCategories(), {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+    })
   } catch (error) {
     console.error('Order-menu categories GET error:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })

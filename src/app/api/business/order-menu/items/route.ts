@@ -20,7 +20,7 @@ export async function GET(request: NextRequest) {
     const items = await getOrderMenuItems()
     return NextResponse.json(
       items.map((i) => ({ ...i, imageUrl: normalizeImageUrl(i.imageUrl) })),
-      { status: 200 }
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
     )
   } catch (error) {
     console.error('Order-menu items GET error:', error)

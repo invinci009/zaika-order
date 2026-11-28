@@ -97,7 +97,7 @@ export const orderMenuItemUpsertSchema = z.object({
   id: z.string().min(1).optional(),
   categoryId: z.string().min(1).nullable().optional(),
   name: z.string().min(1).max(120),
-  description: z.string().max(500).optional(),
+  description: z.string().max(500).nullable().optional(),
   imageUrl: z
     .string()
     .max(2000)

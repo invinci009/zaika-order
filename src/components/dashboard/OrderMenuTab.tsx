@@ -75,6 +75,7 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
   const [fFeatured, setFFeatured] = useState(false)
   const [fImageUrl, setFImageUrl] = useState('')
   const [uploadingImage, setUploadingImage] = useState(false)
+  const [savingItem, setSavingItem] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploadSuccess, setUploadSuccess] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -85,13 +86,13 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
   const [generalOn, setGeneralOn] = useState(true)
   const [cfgSaving, setCfgSaving] = useState(false)
 
-  const load = async () => {
-    setLoading(true)
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true)
     try {
       const [c, i, cfg] = await Promise.all([
-        fetch('/api/business/order-menu/categories').then((r) => r.json()),
-        fetch('/api/business/order-menu/items').then((r) => r.json()),
-        fetch('/api/business/ordering-config').then((r) => (r.ok ? r.json() : null)),
+        fetch('/api/business/order-menu/categories', { cache: 'no-store' }).then((r) => r.json()),
+        fetch('/api/business/order-menu/items', { cache: 'no-store' }).then((r) => r.json()),
+        fetch('/api/business/ordering-config', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)),
       ])
       setCategories(Array.isArray(c) ? c : [])
       setItems(Array.isArray(i) ? i : [])
@@ -242,43 +243,52 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
 
   const saveItem = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (savingItem || uploadingImage) return
     const paise = Math.round(parseFloat(fPrice) * 100)
     if (!fName.trim() || !Number.isFinite(paise) || paise < 0) {
       setError('Enter a valid name and price.')
       return
     }
     setError(null)
-    const res = await fetch('/api/business/order-menu/items', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...(editing ? { id: editing.id, options: editing.options } : {}),
-        name: fName.trim(),
-        pricePaise: paise,
-        categoryId: fCat || null,
-        description: fDesc.trim() || undefined,
-        imageUrl: fImageUrl.trim() ? fImageUrl.trim() : null,
-        veg: fVeg,
-        featured: fFeatured,
-      }),
-    })
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}))
-      setError(d.error || 'Failed to save item')
-      return
+    setSavingItem(true)
+    try {
+      const res = await fetch('/api/business/order-menu/items', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(editing ? { id: editing.id, options: editing.options } : {}),
+          name: fName.trim(),
+          pricePaise: paise,
+          categoryId: fCat || null,
+          description: editing ? fDesc.trim() : fDesc.trim() || undefined,
+          imageUrl: fImageUrl.trim() ? fImageUrl.trim() : null,
+          veg: fVeg,
+          featured: fFeatured,
+        }),
+      })
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}))
+        setError(d.error || 'Failed to save item')
+        return
+      }
+      setShowItemForm(false)
+      await load(true)
+      onRefresh()
+    } catch {
+      setError('Network error while saving item')
+    } finally {
+      setSavingItem(false)
     }
-    setShowItemForm(false)
-    load()
-    onRefresh()
   }
 
   const toggle = async (id: string, patch: { available?: boolean; visible?: boolean }) => {
+    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)))
     await fetch('/api/business/order-menu/items', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, ...patch }),
     })
-    load()
+    load(true)
   }
 
   const remove = async (item: MenuItem) => {
@@ -636,10 +646,16 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
                   </Button>
                   <Button
                     type="submit"
-                    disabled={uploadingImage}
+                    disabled={uploadingImage || savingItem}
                     className="bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs rounded-xl cursor-pointer px-4"
                   >
-                    {uploadingImage ? 'Uploading…' : editing ? 'Save Changes' : 'Create Item'}
+                    {uploadingImage
+                      ? 'Uploading…'
+                      : savingItem
+                        ? 'Saving…'
+                        : editing
+                          ? 'Save Changes'
+                          : 'Create Item'}
                   </Button>
                 </div>
               </div>
