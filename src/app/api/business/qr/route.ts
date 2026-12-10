@@ -35,10 +35,7 @@ export async function GET(request: NextRequest) {
   let targetUrl = `${baseUrl}/r/${slug}`
   let qrColor = '#0f172a'
 
-  if (type === 'special' || customPath === 'special-menu') {
-    targetUrl = `${baseUrl}/order/${slug}/special-menu`
-    qrColor = '#1a6234' // Brand emerald green
-  } else if (type === 'menu' || customPath === 'menu') {
+  if (type === 'special' || customPath === 'special-menu' || type === 'menu' || customPath === 'menu') {
     targetUrl = `${baseUrl}/order/${slug}/menu`
     qrColor = '#f59e0b'
   } else if (customPath) {

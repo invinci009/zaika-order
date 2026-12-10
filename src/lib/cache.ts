@@ -34,10 +34,29 @@ declare global {
   var __rp_memoryStore: Map<string, CacheEntry<unknown>> | undefined
   // eslint-disable-next-line no-var
   var __rp_inFlightRequests: Map<string, Promise<unknown>> | undefined
+  // eslint-disable-next-line no-var
+  var __rp_cacheEpochs: Map<string, number> | undefined
 }
 
 const memoryStore = (globalThis.__rp_memoryStore ??= new Map<string, CacheEntry<unknown>>())
 const inFlightRequests = (globalThis.__rp_inFlightRequests ??= new Map<string, Promise<unknown>>())
+const cacheEpochs = (globalThis.__rp_cacheEpochs ??= new Map<string, number>())
+
+function resolveCacheEpoch(key: string): string {
+  let maxEpoch = 0
+  for (const [prefix, epoch] of cacheEpochs.entries()) {
+    const cleanPrefix = prefix.replace(/:+$/, '')
+    if (
+      key === prefix ||
+      key === cleanPrefix ||
+      key.startsWith(`${cleanPrefix}:`) ||
+      key.startsWith(prefix)
+    ) {
+      if (epoch > maxEpoch) maxEpoch = epoch
+    }
+  }
+  return String(maxEpoch)
+}
 
 /**
  * Retrieve cached value if valid, or coalesce and execute `fetcher` and cache result.
@@ -80,9 +99,10 @@ export async function getCached<T>(
       // Try Next.js persistent data cache first (shared cross-lambda on Vercel)
       try {
         const revalidateSeconds = Math.max(1, Math.floor(ttlMs / 1000))
+        const epoch = resolveCacheEpoch(key)
         const cachedFetcher = unstable_cache(
           fetcher,
-          [key],
+          [key, epoch],
           { revalidate: revalidateSeconds, tags: expandTagHierarchy(key) }
         )
         fresh = await cachedFetcher()
@@ -120,10 +140,19 @@ export async function getCached<T>(
 
 /**
  * Invalidate all cache entries matching a prefix or exact key.
- * Call whenever an administrative mutation happens (save settings, edit menu, etc.).
+ * Advances a monotonic prefix epoch so Next.js persistent data cache keys bust even
+ * during Server Component SSR where revalidateTag() is ignored by Next.js 16.
  */
-export function invalidateCache(keyPrefix: string): void {
+export function invalidateCache(keyPrefix: string, epochOverride?: number): void {
   const cleanPrefix = keyPrefix.replace(/:+$/, '')
+  const nextEpoch = typeof epochOverride === 'number' && Number.isFinite(epochOverride) && epochOverride > 0
+    ? epochOverride
+    : Date.now()
+  const prevEpoch = cacheEpochs.get(cleanPrefix) || 0
+  if (nextEpoch > prevEpoch) {
+    cacheEpochs.set(cleanPrefix, nextEpoch)
+  }
+
   for (const key of memoryStore.keys()) {
     if (
       key === keyPrefix ||
@@ -140,7 +169,7 @@ export function invalidateCache(keyPrefix: string): void {
       revalidateTag(cleanPrefix, { expire: 0 })
     }
   } catch {
-    // Graceful fallback if called outside Next.js request context
+    // Graceful fallback if called outside Route Handler / Server Action context
   }
 }
 

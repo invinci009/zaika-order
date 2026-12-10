@@ -56,6 +56,20 @@ const SCOPE_FIELD: Record<SyncScope, keyof SyncStateData> = {
   loyalty: 'loyaltyUpdatedAt',
 }
 
+function toEpochMs(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val
+  if (typeof val === 'string' && val.trim()) {
+    const asNum = Number(val)
+    if (Number.isFinite(asNum)) return asNum
+    const parsed = Date.parse(val)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  if (val && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis()
+  }
+  return 0
+}
+
 function getDb(): Firestore {
   return getAdminFirestore()
 }
@@ -78,12 +92,12 @@ export async function getSyncState(): Promise<SyncStateData> {
       const snap = await getDb().doc('counters/syncState').get()
       const data = snap.exists ? snap.data() : undefined
       const next: SyncStateData = {
-        ordersUpdatedAt: (data?.ordersUpdatedAt as number) || 0,
-        serviceRequestsUpdatedAt: (data?.serviceRequestsUpdatedAt as number) || 0,
-        menuUpdatedAt: (data?.menuUpdatedAt as number) || 0,
-        settingsUpdatedAt: (data?.settingsUpdatedAt as number) || 0,
-        campaignsUpdatedAt: (data?.campaignsUpdatedAt as number) || 0,
-        loyaltyUpdatedAt: (data?.loyaltyUpdatedAt as number) || 0,
+        ordersUpdatedAt: toEpochMs(data?.ordersUpdatedAt),
+        serviceRequestsUpdatedAt: toEpochMs(data?.serviceRequestsUpdatedAt),
+        menuUpdatedAt: toEpochMs(data?.menuUpdatedAt),
+        settingsUpdatedAt: toEpochMs(data?.settingsUpdatedAt),
+        campaignsUpdatedAt: toEpochMs(data?.campaignsUpdatedAt),
+        loyaltyUpdatedAt: toEpochMs(data?.loyaltyUpdatedAt),
       }
       runtime.remote = next
       runtime.fetchedAt = Date.now()
@@ -123,7 +137,7 @@ export async function ensureScopeFresh(scope: SyncScope, cachePrefixes: string[]
   if (sync[field] > runtime.syncedAt[field]) {
     runtime.syncedAt[field] = sync[field]
     for (const prefix of cachePrefixes) {
-      invalidateCache(prefix)
+      invalidateCache(prefix, sync[field])
     }
   }
 }

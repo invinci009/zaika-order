@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
-test('Special Menu Catalog & Mehman Nawazi Integrity', async (t) => {
-  await t.test('All special menu font assets exist on disk in public/fonts and src/app/fonts', () => {
+test('Official Menu Catalog & Brand Integrity', async (t) => {
+  await t.test('All brand font assets exist on disk in public/fonts and src/app/fonts', () => {
     const requiredFonts = [
       'public/fonts/OnStageSerial-Xbold.woff2',
       'public/fonts/OnStageSerial-Xbold.woff',
@@ -34,60 +34,71 @@ test('Special Menu Catalog & Mehman Nawazi Integrity', async (t) => {
     }
   })
 
-  await t.test('Special menu data file exports authoritative items with exact physical menu prices', async () => {
-    const specialDataPath = path.resolve(process.cwd(), 'src/lib/ordering/specialMenuData.ts')
-    assert.ok(fs.existsSync(specialDataPath), 'specialMenuData.ts exists')
-    const content = fs.readFileSync(specialDataPath, 'utf8')
+  await t.test('Canonical menu catalog matches the 12 uploaded menu categories and 168 verified dishes', async () => {
+    const { CANONICAL_MENU_CATEGORIES, CANONICAL_MENU_ITEMS } = await import(
+      '../src/lib/ordering/canonicalMenu.ts'
+    )
 
-    // Check party pack items and their prices
-    assert.match(content, /special-motter-pulao/)
-    assert.match(content, /50000/) // ₹500
-    assert.match(content, /special-meetha-zarda/)
-    assert.match(content, /80000/) // ₹800
-    assert.match(content, /special-chicken-korma/)
-    assert.match(content, /60000/) // ₹600
-    assert.match(content, /special-mutton-korma/)
-    assert.match(content, /120000/) // ₹1,200
-    assert.match(content, /special-chicken-stick-kabab/)
-    assert.match(content, /120000/) // ₹1,200
-    assert.match(content, /special-murg-mussallam/)
-    assert.match(content, /65000/) // ₹650
-    assert.match(content, /special-mutton-raan-e-arabian/)
-    assert.match(content, /250000/) // ₹2,500
-    assert.match(content, /special-baby-naan/)
-    assert.match(content, /45000/) // ₹450
+    assert.equal(CANONICAL_MENU_CATEGORIES.length, 12)
+    assert.equal(CANONICAL_MENU_ITEMS.length, 168)
 
-    // Check Shan-E-Biryani handis and prices
-    assert.match(content, /special-chicken-biryani-handi-45/)
-    assert.match(content, /750000/) // ₹7,500
-    assert.match(content, /special-chicken-biryani-handi-80/)
-    assert.match(content, /1400000/) // ₹14,000
-    assert.match(content, /special-mutton-biryani-handi-45/)
-    assert.match(content, /1250000/) // ₹12,500
-    assert.match(content, /special-mutton-biryani-handi-80/)
-    assert.match(content, /2150000/) // ₹21,500
+    const byName = new Map(CANONICAL_MENU_ITEMS.map((i) => [i.name, i]))
+
+    // Verified corrected prices & names from uploaded menu card images
+    assert.equal(byName.get('Lemon Chilli Dry')?.priceRupees, 230)
+    assert.equal(byName.get('Paneer Mushroom Masala')?.priceRupees, 340)
+    assert.equal(byName.get('Chicken Bharta')?.priceRupees, 320)
+    assert.equal(byName.get('Chicken Kolhapuri')?.priceRupees, 300)
+    assert.equal(byName.get('Chicken Stuff Naan')?.priceRupees, 130)
+    assert.equal(byName.get('Veg Schezwan Noodles')?.priceRupees, 140)
+    assert.ok(byName.has('Veg Cheese Ball'))
+    assert.ok(byName.has('Chicken Murgha Musallam'))
+    assert.ok(byName.has('Chicken Rara'))
+    assert.ok(byName.has('Soya Malai Chap'))
+    assert.ok(byName.has('Lachha Butter Paratha'))
+
+    // Removed extra non-menu items must not exist anywhere in canonical catalog
+    for (const removed of [
+      'Mutton Handi Biryani',
+      'Chicken Dum Biryani',
+      'Double Egg Chicken Roll',
+      'Paneer Kathi Roll',
+      'Veg Cheese Roll',
+      'Motter Pulao',
+      'Meetha Zarda',
+      'Chicken Korma',
+      'Mutton Korma',
+      'Chicken Stick Kabab (Boneless)',
+      'Murg Mussallam',
+      'Mutton Rane-E-Arabian',
+      'Baby Naan',
+      'Chicken Biryani Handi (40-45 Persons)',
+      'Chicken Biryani Handi (75-80 Persons)',
+      'Mutton Biryani Handi (40-45 Persons)',
+      'Mutton Biryani Handi (75-80 Persons)',
+    ]) {
+      assert.ok(!byName.has(removed), `Non-menu item must not exist: ${removed}`)
+    }
   })
 
-  await t.test('Dedicated Special Menu page and routes exist', () => {
+  await t.test('Legacy special-menu route redirects cleanly to main menu with zero hardcoded Party Packs', async () => {
+    const { PARTY_PACK_ITEMS, SHAN_E_BIRYANI_GROUPS } = await import(
+      '../src/lib/ordering/specialMenuData.ts'
+    )
+    assert.equal(PARTY_PACK_ITEMS.length, 0)
+    assert.equal(SHAN_E_BIRYANI_GROUPS.length, 0)
+
     const specialPagePath = path.resolve(process.cwd(), 'src/app/order/[slug]/special-menu/page.tsx')
-    assert.ok(fs.existsSync(specialPagePath), 'special-menu/page.tsx exists')
+    assert.ok(fs.existsSync(specialPagePath), 'special-menu/page.tsx exists as redirect')
     const pageContent = fs.readFileSync(specialPagePath, 'utf8')
-
-    // Verifies full ordering functionality
-    assert.ok(pageContent.includes('handleAddItem'), 'Has Add to cart handler')
-    assert.ok(pageContent.includes('handleChangeQty'), 'Has Stepper quantity handler')
-    assert.ok(pageContent.includes('View Tray'), 'Has floating tray button')
-    assert.ok(pageContent.includes('Proceed to Checkout'), 'Has checkout link')
-    assert.ok(pageContent.includes('font-onstage'), 'Has On Stage Serial Xbold font applied')
+    assert.ok(pageContent.includes('redirect('), 'Redirects /special-menu to /menu')
   })
 
-  await t.test('QR code API route supports type=special pointing to /order/[slug]/special-menu', () => {
+  await t.test('QR code API route points type=special to /order/[slug]/menu', () => {
     const qrRoutePath = path.resolve(process.cwd(), 'src/app/api/business/qr/route.ts')
     assert.ok(fs.existsSync(qrRoutePath), 'qr/route.ts exists')
     const content = fs.readFileSync(qrRoutePath, 'utf8')
-    assert.ok(content.includes("type === 'special'"), 'Handles type === special')
-    assert.ok(content.includes('/order/${slug}/special-menu'), 'Target URL is special-menu')
-    assert.ok(content.includes('#1a6234'), 'Uses brand emerald green for special QR')
+    assert.ok(content.includes('/order/${slug}/menu'), 'Points to main menu URL')
   })
 
   await t.test('globals.css declares On Stage Serial Xbold with local font files', () => {
