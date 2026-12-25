@@ -199,6 +199,7 @@ test('Cloudflare Security Audit Skill — Vulnerability Patch Verification', asy
     const resetContent = fs.readFileSync(path.resolve(root, 'src/app/api/auth/reset-password/route.ts'), 'utf8')
     const loyaltyAuthContent = fs.readFileSync(path.resolve(root, 'src/app/api/public/loyalty/auth/route.ts'), 'utf8')
     const ordersTabContent = fs.readFileSync(path.resolve(root, 'src/components/dashboard/OrdersTab.tsx'), 'utf8')
+    const thermalPrintContent = fs.readFileSync(path.resolve(root, 'src/lib/ordering/thermalPrint.ts'), 'utf8')
     const customersTabContent = fs.readFileSync(path.resolve(root, 'src/components/dashboard/CustomersPortalTab.tsx'), 'utf8')
     const orderIdRouteContent = fs.readFileSync(path.resolve(root, 'src/app/api/business/orders/[id]/route.ts'), 'utf8')
 
@@ -206,7 +207,10 @@ test('Cloudflare Security Audit Skill — Vulnerability Patch Verification', asy
     assert.ok(authContent.includes('verifyIdToken(token, true)'), 'Checks revoked Firebase ID tokens')
     assert.ok(!resetContent.includes('sent to ${resolvedEmail}'), 'Does not echo resolved admin email on password reset')
     assert.ok(!loyaltyAuthContent.includes('No account found for this number'), 'Uniform login error avoids account enumeration')
-    assert.ok(ordersTabContent.includes('escapeHtml'), 'Escapes untrusted order fields in print HTML (Stored XSS prevention)')
+    assert.ok(
+      ordersTabContent.includes('smartPrintTicket') && thermalPrintContent.includes('escapeHtml'),
+      'Escapes untrusted order fields in print HTML (Stored XSS prevention)'
+    )
     assert.ok(customersTabContent.includes('/^[=+\\-@\\t\\r%|]/'), 'Client CSV export disarms spreadsheet formula injection')
     assert.ok(orderIdRouteContent.includes('adminOrderPatchSchema'), 'Validates business order PATCH body with Zod')
   })

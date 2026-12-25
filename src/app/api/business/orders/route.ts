@@ -94,6 +94,9 @@ export async function GET(request: NextRequest) {
         subtotalPaise: o.subtotalPaise,
         taxPaise: o.taxPaise,
         chargePaise: o.chargePaise,
+        loyalty: o.loyalty
+          ? { rewardName: o.loyalty.rewardName, discountPaise: o.loyalty.discountPaise }
+          : undefined,
         fulfilment: o.fulfilment,
         paymentStatus: o.paymentStatus,
         paidPaise: o.paidPaise,

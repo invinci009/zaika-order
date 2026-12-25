@@ -38,9 +38,16 @@ export interface IncomingOrderInfo {
   customerName?: string
   customerPhone?: string
   notes?: string
+  subtotalPaise?: number
+  taxPaise?: number
+  chargePaise?: number
   totalPaise?: number
   paidPaise?: number
   refundedPaise?: number
+  loyalty?: {
+    rewardName?: string | null
+    discountPaise?: number
+  }
   paymentStatus?: string
   fulfilment: string
   createdAt?: string
@@ -48,6 +55,7 @@ export interface IncomingOrderInfo {
     itemId?: string
     itemName: string
     quantity: number
+    lineTotalPaise?: number
     options?: Array<{ optionName: string }>
   }>
   itemCount?: number

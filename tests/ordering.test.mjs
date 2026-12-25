@@ -276,4 +276,69 @@ describe('table anti-collision & cart isolation', () => {
   })
 })
 
+describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML)', () => {
+  const sampleOrder = {
+    id: 'ord_test_1',
+    orderNumber: 'ORD-000326',
+    orderType: 'DINE_IN',
+    tableLabel: 'Counter',
+    customerName: 'VIP Guest <script>',
+    customerPhone: '9876543210',
+    notes: 'Extra spicy',
+    items: [
+      { itemName: 'Veg Sweet Corn', quantity: 1, lineTotalPaise: 11000, options: [] },
+    ],
+    subtotalPaise: 11000,
+    taxPaise: 550,
+    chargePaise: 0,
+    totalPaise: 11550,
+    paidPaise: 0,
+    paymentStatus: 'UNPAID',
+    createdAt: '2026-12-25T18:00:00.000Z',
+  }
+
+  it('builds valid 80mm and 58mm ESC/POS receipts ending with hardware auto-cut (GS V 66 3)', async () => {
+    const { generateEscPosTicket } = await import('../src/lib/ordering/thermalPrint.ts')
+
+    const kotBytes = generateEscPosTicket(sampleOrder, 'kitchen', '80mm')
+    assert.equal(kotBytes[0], 0x1b)
+    assert.equal(kotBytes[1], 0x40)
+    // Must end with GS V 66 3 (0x1d 0x56 0x42 0x03) autocut
+    assert.deepEqual(Array.from(kotBytes.slice(-4)), [0x1d, 0x56, 0x42, 0x03])
+    const kotText = Buffer.from(kotBytes).toString('ascii')
+    assert.ok(kotText.includes('PM ZAIKA RESTAURANT'))
+    assert.ok(kotText.includes('KITCHEN ORDER TICKET'))
+    assert.ok(kotText.includes('1 x Veg Sweet Corn'))
+    assert.ok(kotText.includes('CHEF NOTE: Extra spicy'))
+
+    const billBytes58 = generateEscPosTicket(sampleOrder, 'receipt', '58mm')
+    const billText58 = Buffer.from(billBytes58).toString('ascii')
+    assert.ok(billText58.includes('Rs.115.50'))
+    assert.ok(!billText58.includes('₹'), 'Raw ESC/POS bytes use ASCII Rs. instead of multi-byte ₹')
+  })
+
+  it('builds zero-clipping 80mm and 58mm HTML tickets with XSS escaping & loyalty discount', async () => {
+    const { buildThermalPrintHtml } = await import('../src/lib/ordering/thermalPrint.ts')
+
+    const html80 = buildThermalPrintHtml(
+      {
+        ...sampleOrder,
+        totalPaise: 7550,
+        loyalty: { rewardName: 'VIP ₹40 Off', discountPaise: 4000 },
+      },
+      'receipt',
+      '80mm'
+    )
+    assert.ok(html80.includes('size: 80mm auto'))
+    assert.ok(html80.includes('width: 72mm'))
+    assert.ok(html80.includes('&lt;script&gt;'), 'Customer name must be HTML-escaped')
+    assert.ok(html80.includes('VIP ₹40 Off'))
+
+    const html58 = buildThermalPrintHtml(sampleOrder, 'kitchen', '58mm')
+    assert.ok(html58.includes('size: 58mm auto'))
+    assert.ok(html58.includes('width: 48mm'))
+  })
+})
+
+
 
