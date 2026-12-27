@@ -5,6 +5,7 @@ import { useParams } from 'next/navigation'
 import Link from 'next/link'
 import { Loader2, AlertTriangle, CheckCircle2, ChefHat, BellRing, Receipt, Phone, RefreshCw, XCircle, PartyPopper, Sparkles, Gift, Star, ArrowRight, Copy, Check, Crown, Package } from 'lucide-react'
 import { formatPaise, formatTableDisplay, isParcelLabel } from '@/lib/ordering/rules.mjs'
+import { OrderConfirmationSkeleton } from '@/components/ui/SkeletonLoaders'
 
 const STATUS_META: Record<string, { label: string; hint: string }> = {
   RECEIVED: { label: 'Order Received', hint: 'Sent to the kitchen. Please wait for confirmation.' },
@@ -33,6 +34,7 @@ interface TrackedOrder {
   subtotalPaise: number
   taxPaise: number
   chargePaise: number
+  discountPaise?: number
   totalPaise: number
   fulfilment: string
   cancellationReason?: string | null
@@ -40,6 +42,11 @@ interface TrackedOrder {
   paymentInstructions: string
   restaurantPhone: string | null
   createdAt: string
+  coupon?: {
+    code: string
+    title?: string
+    discountPaise: number
+  } | null
   // Loyalty context
   loyaltyAwarded?: boolean
   loyaltyPointsEarned?: number
@@ -72,6 +79,7 @@ export default function OrderConfirmationPage() {
 
   const [mounted, setMounted] = useState(false)
   const [accessToken, setAccessToken] = useState<string | null>(null)
+  const [sessionChecked, setSessionChecked] = useState(false)
   const [order, setOrder] = useState<TrackedOrder | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -86,7 +94,7 @@ export default function OrderConfirmationPage() {
     setMounted(true)
     const token = readAccessToken(orderId)
     setAccessToken(token)
-    // Check if customer is currently logged in to loyalty
+    // Check if customer is currently logged in to loyalty session cookie
     fetch('/api/public/loyalty/auth', { cache: 'no-store' })
       .then(async (res) => {
         if (res.ok) {
@@ -95,15 +103,20 @@ export default function OrderConfirmationPage() {
         }
       })
       .catch(() => {})
+      .finally(() => setSessionChecked(true))
   }, [orderId])
+
+  const canTrack = Boolean(accessToken) || loyaltyLoggedIn
+
   const fetchOrder = useCallback(async (silent = false, force = false) => {
-    if (!accessToken) return
+    if (!canTrack) return
     if (!silent) setRefreshing(true)
     try {
       const headers: Record<string, string> = { 'Cache-Control': 'no-cache' }
       if (silent && !force && etagRef.current) headers['If-None-Match'] = etagRef.current
 
-      const res = await fetch(`/api/public/orders/${orderId}?token=${encodeURIComponent(accessToken)}`, { headers })
+      const qs = accessToken ? `?token=${encodeURIComponent(accessToken)}` : ''
+      const res = await fetch(`/api/public/orders/${orderId}${qs}`, { headers })
       if (res.status === 304) {
         return
       }
@@ -127,7 +140,7 @@ export default function OrderConfirmationPage() {
     } finally {
       setRefreshing(false)
     }
-  }, [accessToken, orderId, slug])
+  }, [accessToken, canTrack, orderId, slug])
 
   const handleClaimPoints = async () => {
     if (!order) return
@@ -155,12 +168,13 @@ export default function OrderConfirmationPage() {
 
   // 1. Instant Real-time Server-Sent Events (SSE) Stream
   useEffect(() => {
-    if (!accessToken || !orderId) return
+    if (!canTrack || !orderId) return
     if (order && (order.fulfilment === 'SERVED' || order.fulfilment === 'CANCELLED')) return
 
     let es: EventSource | null = null
     try {
-      es = new EventSource(`/api/public/orders/${orderId}/events?token=${encodeURIComponent(accessToken)}`)
+      const qs = accessToken ? `?token=${encodeURIComponent(accessToken)}` : ''
+      es = new EventSource(`/api/public/orders/${orderId}/events${qs}`)
       es.onopen = () => {
         sseActiveRef.current = true
       }
@@ -199,11 +213,11 @@ export default function OrderConfirmationPage() {
       sseActiveRef.current = false
       if (es) es.close()
     }
-  }, [accessToken, orderId, order?.fulfilment, fetchOrder])
+  }, [accessToken, canTrack, orderId, order?.fulfilment, fetchOrder])
 
   // 2. Adaptive Polling: 0-load when SSE is live, safe 8s fallback if SSE drops
   useEffect(() => {
-    if (!accessToken) return
+    if (!canTrack) return
     fetchOrder()
 
     if (order && (order.fulfilment === 'SERVED' || order.fulfilment === 'CANCELLED')) {
@@ -240,28 +254,34 @@ export default function OrderConfirmationPage() {
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
     }
-  }, [accessToken, fetchOrder, order?.fulfilment])
+  }, [canTrack, fetchOrder, order?.fulfilment])
 
-  if (!mounted) {
-    return (
-      <div className="min-h-screen bg-stone-50 flex items-center justify-center">
-        <div className="text-center space-y-3 text-stone-500">
-          <Loader2 className="w-8 h-8 mx-auto animate-spin text-amber-600" />
-          <p className="text-sm font-medium">Loading order…</p>
-        </div>
-      </div>
-    )
+  if (!mounted || (!accessToken && !sessionChecked)) {
+    return <OrderConfirmationSkeleton />
   }
 
-  if (!accessToken) {
+  if (!canTrack) {
     return (
-      <div className="min-h-screen bg-stone-50 flex items-center justify-center p-4">
-        <div className="max-w-sm text-center p-8 rounded-3xl bg-white border border-stone-200 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-300">
-          <div className="w-16 h-16 mx-auto rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center">
+      <div className="min-h-screen bg-[#07030b] flex items-center justify-center p-4">
+        <div className="max-w-sm text-center p-8 rounded-3xl bg-[#140b20] border border-[#2b1942] shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-300">
+          <div className="w-16 h-16 mx-auto rounded-2xl bg-[#f59e0b]/10 border border-[#f59e0b]/30 text-[#f59e0b] flex items-center justify-center">
             <AlertTriangle className="w-8 h-8" />
           </div>
-          <p className="text-sm text-stone-600 leading-relaxed">This tracking link needs its access code. Please open it from the device used to order.</p>
-          <Link href={`/order/${slug}`} className="text-sm text-amber-700 font-bold underline">Back to ordering</Link>
+          <h2 className="text-lg font-black text-white">Sign in to track this order</h2>
+          <p className="text-sm text-[#9B92A6] leading-relaxed">
+            Log in with the mobile number you ordered with (or open the tracking link from the original device).
+          </p>
+          <div className="flex flex-col gap-2.5 pt-1">
+            <Link
+              href={`/order/${slug}/loyalty`}
+              className="w-full py-3 px-4 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b] text-sm font-black transition-colors"
+            >
+              Login with Mobile Number
+            </Link>
+            <Link href={`/order/${slug}/menu`} className="text-xs text-[#f59e0b] font-bold hover:underline">
+              Back to Menu
+            </Link>
+          </div>
         </div>
       </div>
     )
@@ -284,14 +304,7 @@ export default function OrderConfirmationPage() {
   }
 
   if (!order) {
-    return (
-      <div className="min-h-screen bg-[#07030b] flex items-center justify-center">
-        <div className="text-center space-y-3 text-[#9B92A6]">
-          <Loader2 className="w-8 h-8 mx-auto animate-spin text-[#f59e0b]" />
-          <p className="text-sm font-bold text-white">Loading order status…</p>
-        </div>
-      </div>
-    )
+    return <OrderConfirmationSkeleton />
   }
 
   const meta = STATUS_META[order.fulfilment] || STATUS_META.RECEIVED
@@ -558,8 +571,15 @@ export default function OrderConfirmationPage() {
           })}
           <div className="border-t border-[#2b1942] pt-3 space-y-1.5 text-sm">
             <div className="flex justify-between text-[#9B92A6]"><span>Subtotal</span><span className="text-white">{formatPaise(order.subtotalPaise)}</span></div>
-            <div className="flex justify-between text-[#9B92A6]"><span>Tax</span><span className="text-white">{formatPaise(order.taxPaise)}</span></div>
-            {order.chargePaise > 0 && <div className="flex justify-between text-[#9B92A6]"><span>Charges</span><span className="text-white">{formatPaise(order.chargePaise)}</span></div>}
+            {order.coupon && order.coupon.discountPaise > 0 && (
+              <div className="flex justify-between text-emerald-400 font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                  Coupon ({order.coupon.code})
+                </span>
+                <span>−{formatPaise(order.coupon.discountPaise)}</span>
+              </div>
+            )}
             {(order.loyaltyDiscountPaise ?? 0) > 0 && (
               <div className="flex justify-between text-emerald-400 font-semibold">
                 <span className="flex items-center gap-1.5">
@@ -569,6 +589,8 @@ export default function OrderConfirmationPage() {
                 <span>−{formatPaise(order.loyaltyDiscountPaise!)}</span>
               </div>
             )}
+            <div className="flex justify-between text-[#9B92A6]"><span>Tax</span><span className="text-white">{formatPaise(order.taxPaise)}</span></div>
+            {order.chargePaise > 0 && <div className="flex justify-between text-[#9B92A6]"><span>Charges</span><span className="text-white">{formatPaise(order.chargePaise)}</span></div>}
             <div className="flex justify-between font-extrabold text-lg pt-1"><span className="text-white">Total</span><span className="text-[#f59e0b] font-black">{formatPaise(order.totalPaise)}</span></div>
             <p className="text-[11px] text-[#9B92A6]">Payment: {order.paymentStatus === 'PAID' ? 'Paid' : 'Pay at counter'} • {order.paymentInstructions}</p>
           </div>

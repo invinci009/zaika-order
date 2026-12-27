@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getOrder, getOrderEvents } from '@/lib/firebase/ordering'
 import { verifyTokenAgainstHash } from '@/lib/ordering/tokens'
+import { getCustomerSession } from '@/lib/loyalty/session'
 import { maskPhone, isParcelLabel } from '@/lib/ordering/rules.mjs'
 import { getRestaurantSettings } from '@/lib/firebase/firestore'
 import { getRestaurantConfig } from '@/config/loader'
 
 // GET /api/public/orders/[id]?token=...
-// Scoped customer tracking: unguessable access token required. Returns only
-// the customer's own limited public info (phone masked).
+// Scoped customer tracking: authorizes via either the per-order access token
+// OR an authenticated customer session cookie whose phone matches the order.
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params
@@ -16,7 +17,17 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
     const order = await getOrder(id).catch(() => null)
     if (!order) return NextResponse.json({ error: 'Order not found' }, { status: 404 })
-    if (!token || !verifyTokenAgainstHash(token, order.accessTokenHash)) {
+
+    const hasValidToken = Boolean(token && verifyTokenAgainstHash(token, order.accessTokenHash))
+    let hasMatchingSession = false
+    if (!hasValidToken) {
+      const session = await getCustomerSession(request).catch(() => null)
+      const orderPhoneDigits = (order.customerPhone || '').replace(/\D/g, '').slice(-10)
+      if (session?.verified && orderPhoneDigits.length === 10 && orderPhoneDigits === session.customerId) {
+        hasMatchingSession = true
+      }
+    }
+    if (!hasValidToken && !hasMatchingSession) {
       return NextResponse.json({ error: 'Not authorized to view this order' }, { status: 403 })
     }
 
@@ -54,6 +65,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         subtotalPaise: order.subtotalPaise,
         taxPaise: order.taxPaise,
         chargePaise: order.chargePaise,
+        discountPaise: order.discountPaise ?? ((order.coupon?.discountPaise ?? 0) + (order.loyalty?.discountPaise ?? 0)),
         totalPaise: order.totalPaise,
         fulfilment: order.fulfilment,
         cancellationReason,
@@ -61,6 +73,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         paymentInstructions: 'Please pay at the counter. Show this order number to the staff.',
         restaurantPhone: settings?.contact?.phone || config.contact.phone || null,
         createdAt: order.createdAt,
+        coupon: order.coupon ?? null,
         // Loyalty context for the confirmation page.
         loyaltyAwarded: order.loyaltyAwarded ?? false,
         loyaltyPointsEarned: order.loyaltyPointsEarned ?? 0,

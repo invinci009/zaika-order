@@ -27,7 +27,19 @@ import {
   Package,
   UtensilsCrossed,
 } from 'lucide-react'
-import { formatPaise, isValidIndianPhone, formatTableDisplay, isParcelLabel, maskPhone } from '@/lib/ordering/rules.mjs'
+import {
+  formatPaise,
+  isValidIndianPhone,
+  isValidGuestName,
+  formatTableDisplay,
+  isParcelLabel,
+  maskPhone,
+  COUPON_CATALOG,
+  evaluateCoupon,
+  ROYAL_POINTS_INSTANT_TICKET,
+  computeQuoteWithDiscounts,
+} from '@/lib/ordering/rules.mjs'
+import { CheckoutPageSkeleton } from '@/components/ui/SkeletonLoaders'
 import { loadCart, saveCart, clearCart, getActiveOrderSession, saveActiveOrderSession, type CartLine, type ActiveSession } from '@/lib/ordering/cart'
 
 const QUICK_NOTES = [
@@ -85,7 +97,6 @@ export default function CheckoutPage() {
   const initialIsParcel = isParcelLabel(tableParam) || searchParams.get('orderType') === 'PARCEL' || searchParams.get('mode') === 'parcel'
   const [orderType, setOrderType] = useState<'DINE_IN' | 'PARCEL'>(initialIsParcel ? 'PARCEL' : 'DINE_IN')
   const [tableLabel, setTableLabel] = useState<string | null>(initialIsParcel ? 'Parcel' : tableParam || null)
-  const [customTableInput, setCustomTableInput] = useState('')
   const [tablePickerOpen, setTablePickerOpen] = useState(false)
   const [availableTables, setAvailableTables] = useState<Array<{ id: string; label: string; state?: string }>>([])
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null)
@@ -93,14 +104,23 @@ export default function CheckoutPage() {
   const [loyaltySession, setLoyaltySession] = useState<LoyaltySession | null>(null)
   const [loyaltyEnabled, setLoyaltyEnabled] = useState(true)
   const [rewardOptions, setRewardOptions] = useState<RewardOption[]>([])
-  const [selectedRewardId, setSelectedRewardId] = useState<string | null>(null)
+  const [selectedRewardId, setSelectedRewardId] = useState<string | null>(() =>
+    searchParams.get('vip50') === '1' ? ROYAL_POINTS_INSTANT_TICKET.rewardId : null
+  )
+  const [couponCodeInput, setCouponCodeInput] = useState(() => (searchParams.get('coupon') || '').toUpperCase())
+  const [appliedCouponCode, setAppliedCouponCode] = useState<string | null>(() => {
+    const c = (searchParams.get('coupon') || '').trim().toUpperCase()
+    return COUPON_CATALOG.some((item) => item.code === c) ? c : null
+  })
+  const [couponMsg, setCouponMsg] = useState<string | null>(null)
   const [rewardExpanded, setRewardExpanded] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [name, setName] = useState(() => {
     if (typeof window === 'undefined') return ''
     try {
-      return localStorage.getItem('rp_customer_name') || ''
+      const saved = localStorage.getItem('rp_customer_name') || ''
+      return isValidGuestName(saved) ? saved : ''
     } catch {
       return ''
     }
@@ -149,19 +169,21 @@ export default function CheckoutPage() {
       if (!res.ok) {
         throw new Error(data.error || 'Failed to authenticate mobile number')
       }
+      const validReturnedName = isValidGuestName(data.customer.name) ? data.customer.name : ''
+      const resolvedName = validReturnedName || (isValidGuestName(n) ? n : '')
       setLoyaltySession({
         customerId: data.customer.customerId,
-        name: data.customer.name || n,
+        name: resolvedName,
         verified: true,
         pointsPerOrder: data.config?.pointsPerOrder ?? 20,
         snapshot: data.snapshot,
       })
       setLoyaltyEnabled(!!data.config?.enabled)
       setPhone(data.customer.customerId)
-      if (data.customer.name) setName(data.customer.name)
+      if (resolvedName) setName(resolvedName)
       try {
         localStorage.setItem('rp_customer_phone', data.customer.customerId)
-        if (data.customer.name) localStorage.setItem('rp_customer_name', data.customer.name)
+        if (resolvedName) localStorage.setItem('rp_customer_name', resolvedName)
       } catch {}
       return true
     } catch (err) {
@@ -230,19 +252,20 @@ export default function CheckoutPage() {
         const data = await res.json().catch(() => ({}))
         if (!res.ok) return
         if (data.customer && data.config) {
-          setLoyaltySession({ customerId: data.customer.customerId, name: data.customer.name, verified: true, pointsPerOrder: data.config.pointsPerOrder ?? 20, snapshot: data.snapshot })
+          const validServerName = isValidGuestName(data.customer.name) ? data.customer.name : ''
+          setLoyaltySession({ customerId: data.customer.customerId, name: validServerName, verified: true, pointsPerOrder: data.config.pointsPerOrder ?? 20, snapshot: data.snapshot })
           setLoyaltyEnabled(!!data.config.enabled)
           if (data.customer.customerId) {
             setPhone(data.customer.customerId)
-            if (data.customer.name) {
-              setName(data.customer.name)
+            if (validServerName) {
+              setName(validServerName)
             }
           }
         } else if (typeof window !== 'undefined') {
           try {
             const cachedPhone = localStorage.getItem('rp_customer_phone')
             const cachedName = localStorage.getItem('rp_customer_name')
-            if (cachedPhone && isValidIndianPhone(cachedPhone)) {
+            if (cachedPhone && isValidIndianPhone(cachedPhone) && isValidGuestName(cachedName)) {
               loginCustomer(cachedPhone, cachedName || undefined)
             }
           } catch {}
@@ -285,24 +308,56 @@ export default function CheckoutPage() {
       .catch(() => { /* keep previous list */ })
   }, [loyaltySession?.customerId, loyaltyEnabled, preview.subtotal])
 
-  // Deselect reward if cart changes made it no longer redeemable (e.g. subtotal fell below minOrder)
+  // Include built-in 50 Royal Points = ₹50 OFF instant ticket so users can always redeem it at checkout too
+  const effectiveRewards = useMemo(() => {
+    const hasInstant = rewardOptions.some((r) => r.id === ROYAL_POINTS_INSTANT_TICKET.rewardId)
+    if (hasInstant || !loyaltySession) return rewardOptions
+    const builtIn: RewardOption = {
+      id: ROYAL_POINTS_INSTANT_TICKET.rewardId,
+      name: ROYAL_POINTS_INSTANT_TICKET.rewardName,
+      description: 'Instant ₹50 off bill credit using 50 Royal Points',
+      type: 'FIXED_DISCOUNT',
+      pointsCost: ROYAL_POINTS_INSTANT_TICKET.pointsCost,
+      discountPaise: ROYAL_POINTS_INSTANT_TICKET.discountPaise,
+      discountPctBps: 0,
+      discountMaxPaise: 0,
+      minOrderPaise: 0,
+      stock: null,
+      endAt: null,
+      eligibility:
+        loyaltySession.snapshot.availablePoints >= ROYAL_POINTS_INSTANT_TICKET.pointsCost
+          ? 'OK'
+          : 'NOT_ENOUGH_POINTS',
+      redeemable:
+        loyaltySession.snapshot.availablePoints >= ROYAL_POINTS_INSTANT_TICKET.pointsCost &&
+        preview.subtotal > 0,
+    }
+    return [builtIn, ...rewardOptions]
+  }, [rewardOptions, loyaltySession, preview.subtotal])
+
+  // Deselect reward if cart changes made it no longer redeemable
   useEffect(() => {
-    if (selectedRewardId && rewardOptions.length > 0) {
-      const cur = rewardOptions.find((r) => r.id === selectedRewardId)
+    if (selectedRewardId && effectiveRewards.length > 0) {
+      const cur = effectiveRewards.find((r) => r.id === selectedRewardId)
       if (cur && !cur.redeemable) {
         setSelectedRewardId(null)
       }
     }
-  }, [rewardOptions, selectedRewardId])
+  }, [effectiveRewards, selectedRewardId])
+
+  const couponEval = useMemo(() => {
+    if (!appliedCouponCode) return { valid: false, discountPaise: 0, message: '', coupon: null }
+    return evaluateCoupon(appliedCouponCode, { subtotalPaise: preview.subtotal, orderType })
+  }, [appliedCouponCode, preview.subtotal, orderType])
 
   const phoneValid = isValidIndianPhone(phone)
 
   const selectedReward = useMemo(
-    () => rewardOptions.find((r) => r.id === selectedRewardId && r.redeemable) || null,
-    [rewardOptions, selectedRewardId]
+    () => effectiveRewards.find((r) => r.id === selectedRewardId && r.redeemable) || null,
+    [effectiveRewards, selectedRewardId]
   )
 
-  const loyaltyDiscountPaise = useMemo(() => {
+  const rawLoyaltyDiscountPaise = useMemo(() => {
     if (!selectedReward) return 0
     if (selectedReward.type === 'FIXED_DISCOUNT' || selectedReward.type === 'FREE_ITEM') {
       return Math.min(selectedReward.discountPaise, preview.subtotal)
@@ -315,32 +370,52 @@ export default function CheckoutPage() {
     return 0
   }, [selectedReward, preview.subtotal])
 
-  const payableTotal = Math.max(0, preview.total - loyaltyDiscountPaise)
-  const effectiveName = name.trim() || loyaltySession?.name || 'VIP Guest'
-  const effectiveTableSelected = orderType === 'PARCEL' || Boolean(tableLabel && tableLabel.trim())
-  const canSubmit = (phoneValid || !!loyaltySession) && cart.length > 0 && effectiveTableSelected && !submitting && !authLoading
+  const quoteWithDiscounts = useMemo(() => {
+    const quoteLines = preview.lines.map((l) => ({
+      item: { pricePaise: l.lineTotal },
+      quantity: 1,
+      selections: [],
+    }))
+    return computeQuoteWithDiscounts(quoteLines, taxRateBps, chargePaise, {
+      couponDiscountPaise: couponEval.valid ? couponEval.discountPaise : 0,
+      loyaltyDiscountPaise: rawLoyaltyDiscountPaise,
+    })
+  }, [preview.lines, taxRateBps, chargePaise, couponEval, rawLoyaltyDiscountPaise])
 
-  // Debounced auto-login when a 10-digit mobile number is entered
+  const couponDiscountPaise = quoteWithDiscounts.couponDiscountPaise
+  const loyaltyDiscountPaise = quoteWithDiscounts.loyaltyDiscountPaise
+  const payableTotal = quoteWithDiscounts.totalPaise
+  const hasStoredRealName = Boolean(loyaltySession && isValidGuestName(loyaltySession.name))
+  const effectiveName = (isValidGuestName(name) ? name.trim() : '') || (hasStoredRealName ? loyaltySession!.name.trim() : '')
+  const nameValid = isValidGuestName(effectiveName)
+  const effectiveTableSelected = orderType === 'PARCEL' || Boolean(tableLabel && tableLabel.trim())
+  const canSubmit = (phoneValid || !!loyaltySession) && nameValid && cart.length > 0 && effectiveTableSelected && !submitting && !authLoading
+
+  // Debounced auto-login only once BOTH valid 10-digit mobile AND real name are provided
   useEffect(() => {
     if (loyaltySession || authLoading) return
-    const clean = phone.replace(/\D/g, '')
-    const normalized = clean.length === 12 && clean.startsWith('91') ? clean.slice(2) : clean.slice(-10)
-    if (/^[6-9]\d{9}$/.test(normalized)) {
+    if (!isValidGuestName(name)) return
+    const clean = phone.replace(/\D/g, '').replace(/^91/, '').slice(-10)
+    if (/^[6-9]\d{9}$/.test(clean)) {
       const timer = setTimeout(() => {
-        loginCustomer(normalized, name)
+        loginCustomer(clean, name.trim())
       }, 350)
       return () => clearTimeout(timer)
     }
   }, [phone, loyaltySession, authLoading, name, loginCustomer])
 
   const placeOrder = async (confirmUpdatedTotal: boolean) => {
+    if (!nameValid) {
+      setAuthError('Please enter your full name before placing your order.')
+      return
+    }
     setSubmitting(true)
     setSubmitError(null)
     setAuthError(null)
     try {
-      // Step 1: Ensure customer is authenticated before placing the order
-      if (!loyaltySession) {
-        const ok = await loginCustomer(phone, effectiveName)
+      // Step 1: Ensure customer is authenticated and account has real non-generic name
+      if (!loyaltySession || !hasStoredRealName) {
+        const ok = await loginCustomer(phone || loyaltySession?.customerId, effectiveName)
         if (!ok) {
           setSubmitting(false)
           return
@@ -377,7 +452,12 @@ export default function CheckoutPage() {
           idempotencyKey: idemKey,
           clientTotalPaise: payableTotal,
           clientRedeemDiscountPaise: loyaltyDiscountPaise || undefined,
-          redeemRewardId: selectedReward?.id || undefined,
+          couponCode: couponDiscountPaise > 0 && appliedCouponCode ? appliedCouponCode : undefined,
+          redeemRoyalPoints: selectedReward?.id === ROYAL_POINTS_INSTANT_TICKET.rewardId ? true : undefined,
+          redeemRewardId:
+            selectedReward && selectedReward.id !== ROYAL_POINTS_INSTANT_TICKET.rewardId
+              ? selectedReward.id
+              : undefined,
           confirmUpdatedTotal,
           existingOrderId,
           activeOrderAccessToken,
@@ -431,8 +511,8 @@ export default function CheckoutPage() {
         accessToken: data.accessToken,
         orderType: data.orderType || orderType,
         tableLabel: data.tableLabel || tableLabel || 'Parcel',
-        customerPhone: phone.trim(),
-        customerName: name.trim(),
+        customerPhone: (phone.trim() || loyaltySession?.customerId || '').replace(/\D/g, '').slice(-10),
+        customerName: effectiveName,
         createdAt: new Date().toISOString(),
       })
 
@@ -443,8 +523,8 @@ export default function CheckoutPage() {
       const track = `/order/${slug}/confirmation/${data.orderId}?${confirmationParams.toString()}`
       try {
         localStorage.setItem(`rp_order_${data.orderId}`, data.accessToken)
-        localStorage.setItem('rp_customer_name', name.trim())
-        localStorage.setItem('rp_customer_phone', phone.trim())
+        localStorage.setItem('rp_customer_name', effectiveName)
+        localStorage.setItem('rp_customer_phone', (phone.trim() || loyaltySession?.customerId || '').replace(/\D/g, '').slice(-10))
       } catch { /* ignore */ }
       router.push(track)
     } catch (e) {
@@ -459,14 +539,7 @@ export default function CheckoutPage() {
   const menuHref = `/order/${slug}/menu${menuParams.toString() ? `?${menuParams.toString()}` : ''}`
 
   if (loading) {
-    return (
-      <div className="min-h-screen bg-[#07030b] flex items-center justify-center">
-        <div className="text-center space-y-3 text-[#9B92A6]">
-          <Loader2 className="w-8 h-8 mx-auto animate-spin text-[#f59e0b]" />
-          <p className="text-sm font-bold text-white">Preparing royal checkout…</p>
-        </div>
-      </div>
-    )
+    return <CheckoutPageSkeleton />
   }
   if (error) {
     return (
@@ -595,9 +668,79 @@ export default function CheckoutPage() {
             </div>
           )}
           <div className="border-t border-[#2b1942] pt-3 space-y-1.5 text-sm">
+            {/* Promo Coupon Input in Checkout */}
+            <div className="pb-2 space-y-1.5">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={couponCodeInput}
+                  onChange={(e) => {
+                    setCouponCodeInput(e.target.value.toUpperCase())
+                    setCouponMsg(null)
+                  }}
+                  placeholder="Promo code (e.g. ZAIKA25, TABLE10)"
+                  className="flex-1 h-9 px-3 rounded-xl bg-[#0c0615] border border-[#2b1942] text-xs font-bold text-white uppercase placeholder-[#6E6578] focus:outline-none focus:border-[#f59e0b]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const check = evaluateCoupon(couponCodeInput, { subtotalPaise: preview.subtotal, orderType })
+                    if (!check.coupon) {
+                      setCouponMsg(check.message)
+                      return
+                    }
+                    setAppliedCouponCode(check.coupon.code)
+                    setCouponCodeInput(check.coupon.code)
+                    setCouponMsg(check.valid ? `${check.coupon.code} applied!` : check.message)
+                  }}
+                  className="h-9 px-3.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b] text-xs font-black cursor-pointer shrink-0"
+                >
+                  Apply
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {COUPON_CATALOG.map((c) => (
+                  <button
+                    key={c.code}
+                    type="button"
+                    onClick={() => {
+                      const next = appliedCouponCode === c.code ? null : c.code
+                      setAppliedCouponCode(next)
+                      setCouponCodeInput(next || '')
+                      if (next) {
+                        const res = evaluateCoupon(next, { subtotalPaise: preview.subtotal, orderType })
+                        setCouponMsg(res.valid ? `${next} applied!` : res.message)
+                      } else {
+                        setCouponMsg(null)
+                      }
+                    }}
+                    className={`px-2 py-0.5 rounded-lg text-[10px] font-black border cursor-pointer transition-colors ${
+                      appliedCouponCode === c.code
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-[#180e28] text-[#f59e0b] border-[#2b1942] hover:border-[#f59e0b]/40'
+                    }`}
+                  >
+                    {c.code} • {c.title}
+                  </button>
+                ))}
+              </div>
+              {(couponMsg || (appliedCouponCode && !couponEval.valid)) && (
+                <p className={`text-[11px] font-bold ${couponEval.valid ? 'text-emerald-400' : 'text-amber-300'}`}>
+                  {couponMsg || couponEval.message}
+                </p>
+              )}
+            </div>
+
             <div className="flex justify-between text-[#9B92A6]"><span>Subtotal</span><span className="text-white">{formatPaise(preview.subtotal)}</span></div>
-            <div className="flex justify-between text-[#9B92A6]"><span>Tax ({(taxRateBps / 100).toFixed(1)}%)</span><span className="text-white">{formatPaise(preview.tax)}</span></div>
-            {preview.charge > 0 && <div className="flex justify-between text-[#9B92A6]"><span>Charges</span><span className="text-white">{formatPaise(preview.charge)}</span></div>}
+            {couponDiscountPaise > 0 && (
+              <div className="flex justify-between items-center text-emerald-300 font-bold bg-[#142918] px-2.5 py-1.5 rounded-xl border border-emerald-500/40">
+                <span className="flex items-center gap-1.5 text-xs">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Coupon: {appliedCouponCode}</span>
+                </span>
+                <span className="text-xs font-black text-emerald-400">−{formatPaise(couponDiscountPaise)}</span>
+              </div>
+            )}
             {loyaltyDiscountPaise > 0 && (
               <div className="flex justify-between items-center text-emerald-300 font-bold bg-[#142918] px-2.5 py-1.5 rounded-xl border border-emerald-500/40">
                 <span className="flex items-center gap-1.5 text-xs">
@@ -607,10 +750,12 @@ export default function CheckoutPage() {
                 <span className="text-xs font-black text-emerald-400">−{formatPaise(loyaltyDiscountPaise)}</span>
               </div>
             )}
+            <div className="flex justify-between text-[#9B92A6]"><span>Tax ({(taxRateBps / 100).toFixed(1)}%)</span><span className="text-white">{formatPaise(quoteWithDiscounts.taxPaise)}</span></div>
+            {preview.charge > 0 && <div className="flex justify-between text-[#9B92A6]"><span>Charges</span><span className="text-white">{formatPaise(preview.charge)}</span></div>}
             <div className="flex justify-between items-baseline font-extrabold text-lg pt-1">
               <span className="text-white">Total Payable</span>
               <div className="text-right">
-                {loyaltyDiscountPaise > 0 && (
+                {(couponDiscountPaise + loyaltyDiscountPaise) > 0 && (
                   <span className="text-xs text-[#9B92A6] line-through mr-2 font-semibold">
                     {formatPaise(preview.total)}
                   </span>
@@ -647,13 +792,31 @@ export default function CheckoutPage() {
             </div>
 
             <div>
-              <h2 className="text-base font-black text-white">Log in with Mobile Number</h2>
+              <h2 className="text-base font-black text-white">Enter Your Name &amp; Mobile</h2>
               <p className="text-xs text-[#9B92A6] mt-0.5 leading-relaxed">
-                Connect your mobile to earn PM Zaika Royal points, unlock instant discounts, and place your order.
+                Required so kitchen &amp; staff can call your name, plus earn PM Zaika Royal points.
               </p>
             </div>
 
             <div className="space-y-3 pt-1">
+              <div className="space-y-1">
+                <label htmlFor="co-name" className="text-xs font-bold text-amber-100 flex items-center gap-1.5">
+                  <User className="w-3.5 h-3.5 text-[#f59e0b]" /> Your Name *
+                </label>
+                <input
+                  id="co-name"
+                  required
+                  value={name}
+                  onChange={(e) => { setName(e.target.value); setAuthError(null) }}
+                  placeholder="e.g. Aman Kumar"
+                  maxLength={100}
+                  className="w-full h-11 px-3.5 rounded-2xl bg-[#0c0615] border border-[#2b1942] text-white placeholder-[#6E6578] text-sm focus:outline-none focus:border-[#f59e0b] focus:ring-2 focus:ring-amber-400/20 transition-all"
+                />
+                {name.length > 0 && !isValidGuestName(name) && (
+                  <p className="text-[11px] text-rose-400 font-medium">Please enter your full name (at least 2 letters).</p>
+                )}
+              </div>
+
               <div className="space-y-1">
                 <label htmlFor="co-phone" className="text-xs font-bold text-amber-100 flex items-center gap-1.5">
                   <Phone className="w-3.5 h-3.5 text-[#f59e0b]" /> Mobile Number *
@@ -681,25 +844,11 @@ export default function CheckoutPage() {
                 {phone.length > 0 && !phoneValid && (
                   <p className="text-[11px] text-rose-400 font-medium">Enter a valid 10-digit Indian number starting with 6–9.</p>
                 )}
-                {phoneValid && !authLoading && (
+                {phoneValid && isValidGuestName(name) && !authLoading && (
                   <p className="text-[11px] text-emerald-400 font-medium flex items-center gap-1">
-                    <CheckCircle2 className="w-3 h-3" /> Auto-logging in with Royal Club account…
+                    <CheckCircle2 className="w-3 h-3" /> Connecting your Royal Club account…
                   </p>
                 )}
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor="co-name" className="text-xs font-bold text-amber-100 flex items-center gap-1.5">
-                  <User className="w-3.5 h-3.5 text-[#f59e0b]" /> Your Name (optional)
-                </label>
-                <input
-                  id="co-name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Aman Kumar"
-                  maxLength={100}
-                  className="w-full h-11 px-3.5 rounded-2xl bg-[#0c0615] border border-[#2b1942] text-white placeholder-[#6E6578] text-sm focus:outline-none focus:border-[#f59e0b] focus:ring-2 focus:ring-amber-400/20 transition-all"
-                />
               </div>
 
               {authError && (
@@ -712,13 +861,13 @@ export default function CheckoutPage() {
               <button
                 type="button"
                 onClick={() => loginCustomer()}
-                disabled={!phoneValid || authLoading}
+                disabled={!phoneValid || !isValidGuestName(name) || authLoading}
                 className="w-full h-12 rounded-2xl bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b] font-black shadow-lg shadow-amber-500/20 disabled:opacity-40 disabled:cursor-not-allowed transition-all cursor-pointer flex items-center justify-center gap-2 text-xs"
               >
                 {authLoading ? (
                   <><Loader2 className="w-4 h-4 animate-spin text-[#07030b]" /> Verifying Royal Account…</>
                 ) : (
-                  <><Sparkles className="w-4 h-4 text-[#07030b]" /> 1-Tap Login &amp; Check Points</>
+                  <><Sparkles className="w-4 h-4 text-[#07030b]" /> Continue &amp; Check Points</>
                 )}
               </button>
             </div>
@@ -742,7 +891,9 @@ export default function CheckoutPage() {
 
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
-                <h2 className="text-base font-black text-white truncate">{name || loyaltySession.name || 'Royal Guest'}</h2>
+                <h2 className="text-base font-black text-white truncate">
+                  {effectiveName || 'Name required below'}
+                </h2>
                 <p className="text-xs text-amber-200/90 font-medium mt-0.5">
                   +91 {maskPhone(loyaltySession.customerId)}
                 </p>
@@ -754,6 +905,23 @@ export default function CheckoutPage() {
                 </p>
               </div>
             </div>
+
+            {!hasStoredRealName && (
+              <div className="space-y-1 pt-1">
+                <label htmlFor="co-member-name" className="text-xs font-bold text-amber-100 flex items-center gap-1.5">
+                  <User className="w-3.5 h-3.5 text-[#f59e0b]" /> Enter Your Name to Order *
+                </label>
+                <input
+                  id="co-member-name"
+                  required
+                  value={name}
+                  onChange={(e) => { setName(e.target.value); setAuthError(null) }}
+                  placeholder="e.g. Aman Kumar"
+                  maxLength={100}
+                  className="w-full h-11 px-3.5 rounded-2xl bg-[#0c0615] border border-[#f59e0b]/50 text-white placeholder-[#6E6578] text-sm focus:outline-none focus:border-[#f59e0b] focus:ring-2 focus:ring-amber-400/20 transition-all"
+                />
+              </div>
+            )}
 
             <div className="flex items-center justify-between text-xs pt-2 border-t border-white/15 text-amber-100/90">
               <span className="text-[11px] flex items-center gap-1">
@@ -768,21 +936,21 @@ export default function CheckoutPage() {
         )}
 
         {/* Loyalty Rewards Redemption Drawer (When logged in) */}
-        {loyaltyEnabled && loyaltySession && rewardOptions.length > 0 && (
+        {loyaltyEnabled && loyaltySession && effectiveRewards.length > 0 && (
           <section className="p-5 rounded-3xl bg-[#140b20] border border-[#2b1942] shadow-xl space-y-3 animate-in fade-in slide-in-from-bottom-3 duration-300">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-extrabold flex items-center gap-1.5 text-white">
                 <Gift className="w-4 h-4 text-[#f59e0b]" /> Redeem Reward on This Meal
               </h2>
-              {rewardOptions.filter((r) => r.redeemable && loyaltySession.snapshot.availablePoints >= r.pointsCost).length > 0 && (
+              {effectiveRewards.filter((r) => r.redeemable && loyaltySession.snapshot.availablePoints >= r.pointsCost).length > 0 && (
                 <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
-                  {rewardOptions.filter((r) => r.redeemable && loyaltySession.snapshot.availablePoints >= r.pointsCost).length} unlocked
+                  {effectiveRewards.filter((r) => r.redeemable && loyaltySession.snapshot.availablePoints >= r.pointsCost).length} unlocked
                 </span>
               )}
             </div>
 
             <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5 no-scrollbar">
-              {rewardOptions.map((r) => {
+              {effectiveRewards.map((r) => {
                 const enough = loyaltySession.snapshot.availablePoints >= r.pointsCost
                 const isSelected = selectedRewardId === r.id
                 const disabled = !r.redeemable
@@ -1042,7 +1210,7 @@ export default function CheckoutPage() {
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <p className="text-[11px] text-[#9B92A6]">
-                    Select or enter your dining table number:
+                    Select your dining table number:
                   </p>
                   {tableLabel && (
                     <button
@@ -1131,36 +1299,6 @@ export default function CheckoutPage() {
                     )
                   })}
                 </div>
-
-                {/* Custom Table Number Input */}
-                <div className="flex gap-2 pt-1">
-                  <input
-                    type="text"
-                    value={customTableInput}
-                    onChange={(e) => setCustomTableInput(e.target.value)}
-                    placeholder="Or enter table no. (e.g. 14, VIP)"
-                    maxLength={20}
-                    className="flex-1 h-10 px-3 rounded-xl bg-[#0c0615] border border-[#2b1942] focus:border-[#f59e0b] text-white placeholder-[#6E6578] text-xs outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const clean = customTableInput.trim()
-                      if (!clean) return
-                      const formatted = /^\d+$/.test(clean) ? `Table ${clean.padStart(2, '0')}` : clean
-                      setOrderType('DINE_IN')
-                      setTableLabel(formatted)
-                      setCustomTableInput('')
-                      setTablePickerOpen(false)
-                      try {
-                        sessionStorage.setItem(`rp_table_${slug}`, formatted)
-                      } catch {}
-                    }}
-                    className="px-4 h-10 rounded-xl bg-[#2b1942] hover:bg-[#3e245c] text-[#f59e0b] text-xs font-black cursor-pointer transition-colors"
-                  >
-                    Set Table
-                  </button>
-                </div>
               </div>
             ) : null}
           </div>
@@ -1202,6 +1340,8 @@ export default function CheckoutPage() {
             <><Loader2 className="w-5 h-5 animate-spin text-[#07030b]" /> Placing order in kitchen…</>
           ) : !effectiveTableSelected ? (
             <><MapPin className="w-5 h-5 text-[#07030b]" /> Select Table No. or Parcel First</>
+          ) : !nameValid ? (
+            <><User className="w-5 h-5 text-[#07030b]" /> Enter Your Name Above to Order</>
           ) : !loyaltySession ? (
             <><Crown className="w-5 h-5 text-[#07030b]" /> Log In &amp; {orderType === 'PARCEL' ? 'Place Parcel Order' : 'Confirm Order'} • {formatPaise(payableTotal)}</>
           ) : (

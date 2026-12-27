@@ -3,8 +3,10 @@
 /* eslint-disable @next/next/no-img-element */
 
 import React, { useState, useMemo, useEffect, useRef, Suspense } from 'react';
-import { useSearchParams, useParams } from 'next/navigation';
+import { useSearchParams, useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { LazyImage } from '@/components/ui/LazyImage';
+import { MenuDishSkeletonRows, MenuPageSkeleton } from '@/components/ui/SkeletonLoaders';
 import {
   loadCart,
   saveCart,
@@ -15,7 +17,16 @@ import {
   type CartSelection,
   type ActiveSession,
 } from '@/lib/ordering/cart';
-import { formatTableDisplay, isParcelLabel } from '@/lib/ordering/rules.mjs';
+import {
+  formatTableDisplay,
+  isParcelLabel,
+  isValidGuestName,
+  formatPaise,
+  COUPON_CATALOG,
+  evaluateCoupon,
+  ROYAL_POINTS_INSTANT_TICKET,
+  computeQuoteWithDiscounts,
+} from '@/lib/ordering/rules.mjs';
 import { CANONICAL_MENU_ITEMS } from '@/lib/ordering/canonicalMenu';
 import {
   Menu as MenuIcon,
@@ -52,7 +63,8 @@ import {
   ChevronUp,
   Volume2,
   VolumeX,
-  Package
+  Package,
+  History
 } from 'lucide-react';
 import {
   playAddToCartSound,
@@ -150,38 +162,7 @@ const MENU_GROUPS = [
 
 const ADDONS: Array<{ id: string; name: string; price: number; veg: boolean }> = [];
 
-const COUPONS = [
-  {
-    code: 'ZAIKA25',
-    badge: 'POPULAR',
-    title: '25% OFF up to ₹150',
-    subtitle: 'Valid on orders above ₹499 • Biryani, Tandoor & Curries',
-    type: 'percent',
-    value: 25,
-    maxDiscount: 150,
-    minOrder: 499
-  },
-  {
-    code: 'TABLE10',
-    badge: 'DINE-IN',
-    title: 'Flat ₹60 OFF on Table Orders',
-    subtitle: 'Valid on dine-in orders above ₹349',
-    type: 'flat',
-    value: 60,
-    maxDiscount: 60,
-    minOrder: 349
-  },
-  {
-    code: 'ZAIKA40',
-    badge: 'PERK',
-    title: 'Flat ₹40 OFF on Orders',
-    subtitle: 'Valid on orders above ₹249',
-    type: 'flat',
-    value: 40,
-    maxDiscount: 40,
-    minOrder: 249
-  }
-];
+const COUPONS = COUPON_CATALOG;
 
 const TABLES = [
   'Table 01',
@@ -670,11 +651,19 @@ function mergeLiveCatalogItems(
 interface MenuClientProps {
   initialItems?: any[];
   initialCategories?: Array<{ id: string; name: string }>;
+  initialTables?: Array<{ id: string; label: string; state?: string }>;
+  initialTable?: { id: string; label: string; state?: string } | null;
 }
 
-function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps) {
+function MainApp({
+  initialItems = [],
+  initialCategories = [],
+  initialTables = [],
+  initialTable = null,
+}: MenuClientProps) {
   const searchParams = useSearchParams();
   const params = useParams();
+  const router = useRouter();
   const slug = (params?.slug as string) || 'pm-zaika';
   const token = searchParams?.get('token') || '';
   const tableQueryParam = searchParams?.get('table') || '';
@@ -694,7 +683,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
   // Derive initial Order Mode ('DINE_IN' | 'PARCEL') & Table Number from URL / sessionStorage
   const initialDining = useMemo(() => {
     const modeParam = searchParams?.get('mode') || searchParams?.get('orderType');
-    const raw = searchParams?.get('table');
+    const raw = initialTable?.label || searchParams?.get('table');
     if (modeParam && /parcel/i.test(modeParam)) {
       return { mode: 'PARCEL' as const, table: 'Parcel', confirmed: true };
     }
@@ -713,20 +702,20 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       return { mode: 'DINE_IN' as const, table: trimmed, confirmed: true };
     }
     return { mode: 'DINE_IN' as const, table: '', confirmed: false };
-  }, [searchParams]);
+  }, [searchParams, initialTable]);
 
   // Order Mode ('DINE_IN' | 'PARCEL'), Table Number & Steward State
   const [orderType, setOrderType] = useState<'DINE_IN' | 'PARCEL'>(initialDining.mode);
   const [selectedTable, setSelectedTable] = useState<string>(initialDining.table);
-  const [customTableInput, setCustomTableInput] = useState('');
   const [tableModalOpen, setTableModalOpen] = useState(false);
   const [pendingPlaceAfterTable, setPendingPlaceAfterTable] = useState(false);
   const [stewardAlerted, setStewardAlerted] = useState(false);
-  const [availableTables, setAvailableTables] = useState<Array<{ id: string; label: string; state?: string }>>([]);
+  const [availableTables, setAvailableTables] = useState<Array<{ id: string; label: string; state?: string }>>(initialTables);
   const [liveMenuItems, setLiveMenuItems] = useState(() =>
     mergeLiveCatalogItems(MENU_ITEMS, initialItems, initialCategories)
   );
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
+  const catalogEtagRef = useRef<string | null>(null);
 
   useEffect(() => {
     setActiveSession(getActiveOrderSession(slug));
@@ -782,9 +771,15 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
 
     let cancelled = false;
     const syncCatalog = () => {
-      fetch(`/api/public/order-menu?${q.toString()}`, { cache: 'no-store' })
+      const headers: Record<string, string> = { 'Cache-Control': 'no-cache' };
+      if (catalogEtagRef.current) {
+        headers['If-None-Match'] = catalogEtagRef.current;
+      }
+      fetch(`/api/public/order-menu?${q.toString()}`, { headers })
         .then(async (res) => {
-          if (!res.ok || cancelled) return;
+          if (res.status === 304 || !res.ok || cancelled) return;
+          const nextEtag = res.headers.get('ETag');
+          if (nextEtag) catalogEtagRef.current = nextEtag;
           const data = await res.json().catch(() => ({}));
           if (cancelled) return;
           if (Array.isArray(data.items) && data.items.length > 0) {
@@ -809,7 +804,10 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
         .catch(() => { });
     };
 
-    syncCatalog();
+    // SSR already supplied fresh items & tables; only fetch on mount if SSR fallback was empty
+    if (initialItems.length === 0 || initialTables.length === 0) {
+      syncCatalog();
+    }
     const onFocusSync = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       syncCatalog();
@@ -821,7 +819,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       window.removeEventListener('focus', onFocusSync);
       document.removeEventListener('visibilitychange', onFocusSync);
     };
-  }, [slug, token, tableQueryParam]);
+  }, [slug, token, tableQueryParam, initialItems.length, initialTables.length]);
 
   useEffect(() => {
     if (initialDining.confirmed) {
@@ -987,6 +985,49 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
   const [loyaltySnapshot, setLoyaltySnapshot] = useState<{
     availablePoints: number; earnedTotal: number; redeemedTotal: number;
   } | null>(null);
+  const [customerOrders, setCustomerOrders] = useState<Array<{
+    id: string;
+    orderNumber: string;
+    totalPaise: number;
+    fulfilment: string;
+    paymentStatus?: string;
+    createdAt: string;
+    tableLabel?: string | null;
+    loyaltyPointsEarned?: number;
+    items: Array<{ itemName: string; quantity: number; pricePaise?: number }>;
+  }>>([]);
+  const [ordersExpanded, setOrdersExpanded] = useState(false);
+
+  const syncCustomerSession = async () => {
+    try {
+      const res = await fetch('/api/public/loyalty/auth', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data?.customer) {
+        const nextName = isValidGuestName(data.customer.name) ? data.customer.name : '';
+        setLoyaltyCustomer({
+          name: nextName || 'Royal Guest',
+          phone: data.customer.phone,
+          customerId: data.customer.customerId,
+        });
+        setLoyaltyPhone(data.customer.phone || '');
+        if (nextName) setLoyaltyName(nextName);
+        if (data.snapshot) {
+          setLoyaltySnapshot({
+            availablePoints: data.snapshot.availablePoints ?? 0,
+            earnedTotal: data.snapshot.earnedTotal ?? 0,
+            redeemedTotal: data.snapshot.redeemedTotal ?? 0,
+          });
+        }
+        setLoyaltyStep('loggedIn');
+        if (Array.isArray(data.orders)) {
+          setCustomerOrders(data.orders);
+        }
+      } else {
+        setCustomerOrders([]);
+      }
+    } catch { }
+  };
 
   // Modal state
   const [loyaltyModalOpen, setLoyaltyModalOpen] = useState(false);
@@ -1001,7 +1042,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
   // Track if the modal opened as part of place-order flow
   const [loyaltyPendingOrder, setLoyaltyPendingOrder] = useState(false);
 
-  // Restore loyalty session from localStorage on mount
+  // Restore loyalty session from localStorage & sync server session + multi-order history on mount
   useEffect(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -1010,6 +1051,10 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
           const parsed = JSON.parse(saved);
           if (parsed?.customerId && parsed?.phone) {
             setLoyaltyCustomer(parsed);
+            setLoyaltyPhone(parsed.phone);
+            if (isValidGuestName(parsed.name)) {
+              setLoyaltyName(parsed.name);
+            }
             setLoyaltyStep('loggedIn');
           }
         }
@@ -1022,6 +1067,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
         }
       } catch { }
     }
+    syncCustomerSession();
   }, []);
 
   // Persist loyalty customer
@@ -1050,8 +1096,13 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
   // Derived: real points from server, fallback 0 if not logged in
   const royalPoints = loyaltySnapshot?.availablePoints ?? 0;
 
-  // Loyalty login handler (passwordless phone-login)
+  // Loyalty login handler (passwordless phone-login with mandatory customer name)
   const handleLoyaltyPhoneSubmit = async () => {
+    const cleanName = loyaltyName.trim();
+    if (!isValidGuestName(cleanName)) {
+      setLoyaltyError('Please enter your full name (at least 2 letters).');
+      return;
+    }
     const phone = loyaltyPhone.replace(/\D/g, '').slice(-10);
     if (phone.length !== 10 || !/^[6-9]/.test(phone)) {
       setLoyaltyError('Enter a valid 10-digit Indian mobile number.');
@@ -1063,7 +1114,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       const res = await fetch('/api/public/loyalty/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'phone-login', phone, name: loyaltyName.trim() || undefined }),
+        body: JSON.stringify({ action: 'phone-login', phone, name: cleanName }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1072,11 +1123,14 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       }
       // Success — session cookie set by server
       const customer = data.customer;
+      const resolvedName = isValidGuestName(customer.name) ? customer.name : cleanName;
       const snap = data.snapshot;
-      setLoyaltyCustomer({ name: customer.name, phone: customer.phone, customerId: customer.customerId });
+      setLoyaltyCustomer({ name: resolvedName, phone: customer.phone, customerId: customer.customerId });
+      setLoyaltyName(resolvedName);
       if (snap) setLoyaltySnapshot({ availablePoints: snap.availablePoints ?? 0, earnedTotal: snap.earnedTotal ?? 0, redeemedTotal: snap.redeemedTotal ?? 0 });
+      if (Array.isArray(data.orders)) setCustomerOrders(data.orders);
       setLoyaltyStep('loggedIn');
-      showToast(`Welcome back, ${customer.name || 'Royal Guest'}! 🎉`);
+      showToast(`Welcome, ${resolvedName}! 🎉`);
       if (loyaltyPendingOrder) {
         setLoyaltyPendingOrder(false);
         setLoyaltyModalOpen(false);
@@ -1099,6 +1153,8 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
     setLoyaltyOtp('');
     setLoyaltyError('');
     setRedeemPoints(false);
+    setCustomerOrders([]);
+    setOrdersExpanded(false);
     // Clear server cookie
     fetch('/api/public/loyalty/auth', {
       method: 'POST',
@@ -1442,63 +1498,83 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
     setCustomDish(null);
   };
 
-  // --- BILLING & COUPON CALCULATION ---
+  // --- BILLING & COUPON CALCULATION (exact integer paise matching server) ---
   const cartSummary = useMemo(() => {
     const entries = Object.values(cart || {}).filter(
       (e) => e && e.dish && e.dish.id && typeof e.qty === 'number'
     );
     const itemCount = entries.reduce((sum, e) => sum + (e.qty || 0), 0);
-    const subtotal = entries.reduce(
-      (sum, e) => sum + (e.unitPrice || 0) * (e.qty || 0),
-      0
-    );
+    const quoteLines = entries.map((e) => ({
+      item: { pricePaise: Math.round((e.unitPrice || 0) * 100) },
+      quantity: e.qty || 0,
+      selections: [],
+    }));
+    const subtotalPaise = quoteLines.reduce((sum, l) => sum + l.item.pricePaise * l.quantity, 0);
+    const subtotal = subtotalPaise / 100;
 
-    let couponDiscount = 0;
+    let couponDiscountPaise = 0;
     let activeCouponObj = null;
     if (appliedCouponCode) {
-      const c = COUPONS.find((cp) => cp.code === appliedCouponCode);
-      if (c && subtotal >= c.minOrder) {
-        activeCouponObj = c;
-        if (c.type === 'percent') {
-          couponDiscount = Math.min(Math.round((subtotal * c.value) / 100), c.maxDiscount);
-        } else {
-          couponDiscount = c.value;
-        }
+      const check = evaluateCoupon(appliedCouponCode, { subtotalPaise, orderType });
+      if (check.valid && check.coupon) {
+        couponDiscountPaise = check.discountPaise;
+        activeCouponObj = check.coupon;
+      } else if (check.coupon) {
+        activeCouponObj = check.coupon;
       }
     }
 
-    const pointsDiscount = redeemPoints && royalPoints >= 50 && subtotal > 0 ? 50 : 0;
-    const totalDiscount = Math.min(subtotal, couponDiscount + pointsDiscount);
-    const taxable = Math.max(0, subtotal - totalDiscount);
-    const gst = Math.round(taxable * 0.05);
-    const grandTotal = taxable + gst;
+    const requestedPointsPaise =
+      redeemPoints && royalPoints >= ROYAL_POINTS_INSTANT_TICKET.pointsCost && subtotalPaise > 0
+        ? ROYAL_POINTS_INSTANT_TICKET.discountPaise
+        : 0;
+    const serverQuote = computeQuoteWithDiscounts(quoteLines, 500, 0, {
+      couponDiscountPaise,
+      loyaltyDiscountPaise: requestedPointsPaise,
+    });
+
+    const formatRupeeTrim = (paise: number) =>
+      paise % 100 === 0 ? String(paise / 100) : (paise / 100).toFixed(2);
 
     return {
       entries,
       itemCount,
       subtotal,
-      couponDiscount,
-      pointsDiscount,
+      subtotalPaise: serverQuote.subtotalPaise,
+      couponDiscount: serverQuote.couponDiscountPaise / 100,
+      couponDiscountPaise: serverQuote.couponDiscountPaise,
+      couponDiscountDisplay: formatRupeeTrim(serverQuote.couponDiscountPaise),
+      pointsDiscount: serverQuote.loyaltyDiscountPaise / 100,
+      pointsDiscountPaise: serverQuote.loyaltyDiscountPaise,
+      pointsDiscountDisplay: formatRupeeTrim(serverQuote.loyaltyDiscountPaise),
       activeCouponObj,
-      gst,
-      grandTotal
+      gst: serverQuote.taxPaise / 100,
+      taxPaise: serverQuote.taxPaise,
+      gstDisplay: formatRupeeTrim(serverQuote.taxPaise),
+      grandTotal: serverQuote.totalPaise / 100,
+      grandTotalPaise: serverQuote.totalPaise,
+      grandTotalDisplay: formatRupeeTrim(serverQuote.totalPaise),
     };
-  }, [cart, appliedCouponCode, redeemPoints, royalPoints]);
+  }, [cart, appliedCouponCode, redeemPoints, royalPoints, orderType]);
 
   const handleApplyCouponCode = (codeRaw) => {
     const code = codeRaw.trim().toUpperCase();
     const found = COUPONS.find((c) => c.code === code);
     if (!found) {
-      showToast('Invalid coupon code. Try ZAIKA25 or TABLE10.');
+      showToast('Invalid coupon code. Try ZAIKA25, TABLE10, or ZAIKA40.');
+      return;
+    }
+    if (found.dineInOnly && orderType === 'PARCEL') {
+      showToast(`${found.code} is valid on Dine-In table orders only.`);
       return;
     }
     setAppliedCouponCode(found.code);
     setCouponInput(found.code);
-    if (cartSummary.subtotal >= found.minOrder) {
-      showToast(`${found.code} applied to your order!`);
+    const check = evaluateCoupon(found.code, { subtotalPaise: cartSummary.subtotalPaise, orderType });
+    if (check.valid) {
+      showToast(`${found.code} applied — saving ${formatPaise(check.discountPaise)}!`);
     } else {
-      const diff = found.minOrder - cartSummary.subtotal;
-      showToast(`${found.code} saved! Add ₹${diff} more to unlock.`);
+      showToast(check.message || `${found.code} saved!`);
     }
   };
 
@@ -1507,15 +1583,24 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
   // Authoritative order execution (creates real order in Firestore via POST /api/public/orders)
   const executePlaceOrder = async () => {
     const effectivePhone = (loyaltyCustomer?.phone || loyaltyCustomer?.customerId || loyaltyPhone || '').replace(/\D/g, '').slice(-10);
-    const effectiveName = loyaltyCustomer?.name || loyaltyName || 'Royal Guest';
+    const candidateName = (
+      loyaltyName.trim() ||
+      (loyaltyCustomer?.name && isValidGuestName(loyaltyCustomer.name) ? loyaltyCustomer.name.trim() : '')
+    );
 
-    if (!effectivePhone || effectivePhone.length !== 10) {
+    if (!effectivePhone || effectivePhone.length !== 10 || !isValidGuestName(candidateName)) {
+      if (effectivePhone && !loyaltyPhone) setLoyaltyPhone(effectivePhone);
       setLoyaltyPendingOrder(true);
       setLoyaltyModalOpen(true);
       setLoyaltyStep('phone');
-      setLoyaltyError('Please enter your mobile number before placing the order.');
+      setLoyaltyError(
+        !isValidGuestName(candidateName)
+          ? 'Please enter your name so our staff know whose order this is.'
+          : 'Please enter your mobile number before placing the order.'
+      );
       return;
     }
+    const effectiveName = candidateName;
 
     const orderItems = Object.values(cart)
       .filter((c: any) => c && c.dish && c.dish.id && c.qty > 0)
@@ -1555,8 +1640,13 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       activeOrderAccessToken = currentSession.accessToken;
     }
 
-    const clientTotalPaise = Math.round(cartSummary.grandTotal * 100);
-    const clientRedeemDiscountPaise = cartSummary.pointsDiscount > 0 ? Math.round(cartSummary.pointsDiscount * 100) : undefined;
+    const clientTotalPaise = cartSummary.grandTotalPaise;
+    const clientRedeemDiscountPaise =
+      cartSummary.pointsDiscountPaise > 0 ? cartSummary.pointsDiscountPaise : undefined;
+    const activeCouponForServer =
+      cartSummary.couponDiscountPaise > 0 && appliedCouponCode ? appliedCouponCode : undefined;
+    const activeRedeemRoyalPoints =
+      cartSummary.pointsDiscountPaise > 0 && redeemPoints ? true : undefined;
 
     try {
       const res = await fetch('/api/public/orders', {
@@ -1573,6 +1663,8 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
           idempotencyKey: idemKey,
           clientTotalPaise,
           clientRedeemDiscountPaise,
+          couponCode: activeCouponForServer,
+          redeemRoyalPoints: activeRedeemRoyalPoints,
           confirmUpdatedTotal: true,
           existingOrderId,
           activeOrderAccessToken,
@@ -1601,6 +1693,9 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       clearCart(slug, selectedTable);
       setCart({});
       setCookingNotes('');
+      setAppliedCouponCode(null);
+      setCouponInput('');
+      setRedeemPoints(false);
 
       const savedTableLabel = data.tableLabel || effectiveTableLabel || 'Parcel';
       const newSession: ActiveSession = {
@@ -1623,17 +1718,27 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       );
       setCartOpen(false);
 
-      if (loyaltySnapshot) {
-        setLoyaltySnapshot((prev) => prev ? { ...prev, availablePoints: prev.availablePoints + 10, earnedTotal: prev.earnedTotal + 10 } : prev);
+      const redeemedPts = Number(data?.loyalty?.pointsUsed) || 0;
+      if (loyaltySnapshot && redeemedPts > 0) {
+        setLoyaltySnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                availablePoints: Math.max(0, prev.availablePoints - redeemedPts),
+                redeemedTotal: prev.redeemedTotal + redeemedPts,
+              }
+            : prev
+        );
       }
+      syncCustomerSession();
 
-      // Redirect to real-time confirmation / live kitchen status tracker
+      // Redirect to real-time confirmation / live kitchen status tracker using SPA router
       const confirmationParams = new URLSearchParams();
       confirmationParams.set('accessToken', data.accessToken);
       if (token && orderType !== 'PARCEL') confirmationParams.set('token', token);
       if (savedTableLabel) confirmationParams.set('table', savedTableLabel);
       confirmationParams.set('orderType', orderType);
-      window.location.href = `/order/${slug}/confirmation/${data.orderId}?${confirmationParams.toString()}`;
+      router.push(`/order/${slug}/confirmation/${data.orderId}?${confirmationParams.toString()}`);
     } catch (err: any) {
       showToast(err.message || 'Error placing order');
     } finally {
@@ -1649,12 +1754,18 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
       showToast('Please select your Table Number or Parcel first');
       return;
     }
-    if (!loyaltyCustomer) {
-      // Show loyalty login modal first
+    const hasValidName = Boolean(
+      (loyaltyCustomer && isValidGuestName(loyaltyCustomer.name)) || isValidGuestName(loyaltyName)
+    );
+    if (!loyaltyCustomer || !hasValidName) {
+      if (loyaltyCustomer?.phone && !loyaltyPhone) {
+        setLoyaltyPhone(loyaltyCustomer.phone);
+      }
+      // Show identification modal so both name and mobile are collected
       setLoyaltyModalOpen(true);
       setLoyaltyPendingOrder(true);
       setLoyaltyStep('phone');
-      setLoyaltyError('');
+      setLoyaltyError(loyaltyCustomer && !hasValidName ? 'Please enter your name before placing the order.' : '');
     } else {
       executePlaceOrder();
     }
@@ -1938,62 +2049,168 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                   </button>
                 </div>
 
-                {/* Live Kitchen Order Banner (when an order is active) */}
-                {activeSession ? (
-                  <div className="w-full p-3 rounded-[20px] bg-gradient-to-r from-[#1b0a2b] via-[#2d1148] to-[#1b0a2b] border border-[#f59e0b]/40 shadow-[0_8px_20px_rgba(245,158,11,0.15)] flex items-center justify-between gap-3 animate-in fade-in duration-300">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-[#f59e0b]/20 border border-[#f59e0b]/30 flex items-center justify-center shrink-0">
-                        <ChefHat className="w-4 h-4 text-[#f59e0b] animate-pulse" />
-                      </div>
-                      <div className="text-left min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="relative flex h-2 w-2">
-                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#f59e0b] opacity-75"></span>
-                            <span className="relative inline-flex rounded-full h-2 w-2 bg-[#f59e0b]"></span>
-                          </span>
-                          <p className="text-xs font-black text-white truncate tnum">
-                            Order #{activeSession.orderNumber} in Kitchen
-                          </p>
+                {/* Live Kitchen Order Banner (supports 1 or multiple active orders across sessions) */}
+                {(() => {
+                  const activeList: Array<{
+                    id: string;
+                    orderNumber: string;
+                    fulfilment: string;
+                    tableLabel?: string | null;
+                    orderType?: string;
+                    accessToken?: string;
+                    totalPaise?: number;
+                  }> = [];
+                  const seen = new Set<string>();
+                  for (const o of customerOrders) {
+                    const st = (o.fulfilment || '').toUpperCase();
+                    if (st !== 'SERVED' && st !== 'COMPLETED' && st !== 'CANCELLED') {
+                      activeList.push({
+                        id: o.id,
+                        orderNumber: o.orderNumber,
+                        fulfilment: o.fulfilment,
+                        tableLabel: o.tableLabel,
+                        orderType: o.tableLabel && isParcelLabel(o.tableLabel) ? 'PARCEL' : 'DINE_IN',
+                        totalPaise: o.totalPaise,
+                      });
+                    }
+                    seen.add(o.id);
+                  }
+                  if (activeSession && activeSession.orderId && !seen.has(activeSession.orderId)) {
+                    activeList.unshift({
+                      id: activeSession.orderId,
+                      orderNumber: activeSession.orderNumber,
+                      fulfilment: 'RECEIVED',
+                      tableLabel: activeSession.tableLabel,
+                      orderType: activeSession.orderType,
+                      accessToken: activeSession.accessToken,
+                    });
+                  }
+
+                  const stageText = (st?: string) => {
+                    const s = (st || '').toUpperCase();
+                    if (s === 'ACCEPTED') return 'Confirmed';
+                    if (s === 'PREPARING') return 'In Kitchen';
+                    if (s === 'READY') return 'Ready to Serve';
+                    return 'In Kitchen';
+                  };
+
+                  const buildTrackHref = (item: typeof activeList[number]) => {
+                    const q = new URLSearchParams();
+                    if (item.accessToken) q.set('accessToken', item.accessToken);
+                    if (item.tableLabel) q.set('table', item.tableLabel);
+                    const qs = q.toString();
+                    return `/order/${slug}/confirmation/${item.id}${qs ? `?${qs}` : ''}`;
+                  };
+
+                  if (activeList.length > 0) {
+                    const primary = activeList[0];
+                    return (
+                      <div className="space-y-1.5 animate-in fade-in duration-300">
+                        <div className="w-full p-3 rounded-[20px] bg-gradient-to-r from-[#1b0a2b] via-[#2d1148] to-[#1b0a2b] border border-[#f59e0b]/40 shadow-[0_8px_20px_rgba(245,158,11,0.15)] flex items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-xl bg-[#f59e0b]/20 border border-[#f59e0b]/30 flex items-center justify-center shrink-0">
+                              <ChefHat className="w-4 h-4 text-[#f59e0b] animate-pulse" />
+                            </div>
+                            <div className="text-left min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="relative flex h-2 w-2 shrink-0">
+                                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#f59e0b] opacity-75"></span>
+                                  <span className="relative inline-flex rounded-full h-2 w-2 bg-[#f59e0b]"></span>
+                                </span>
+                                <p className="text-xs font-black text-white truncate tnum">
+                                  Order #{primary.orderNumber} • {stageText(primary.fulfilment)}
+                                </p>
+                              </div>
+                              <p className="text-[11px] text-[#FDEBD3] truncate mt-0.5">
+                                {primary.orderType === 'PARCEL' || isParcelLabel(primary.tableLabel)
+                                  ? '📦 Parcel Order'
+                                  : `${formatTableDisplay(primary.tableLabel)}`}
+                                {primary.totalPaise ? ` • ${formatPaise(primary.totalPaise)}` : ''} • Live Tracking
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {activeList.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => setOrdersExpanded((v) => !v)}
+                                className="px-2 py-1.5 rounded-xl bg-[#140b20]/80 border border-[#f59e0b]/40 text-[#f59e0b] text-[10px] font-black inline-flex items-center gap-0.5 cursor-pointer hover:bg-[#1e1033]"
+                              >
+                                <span>+{activeList.length - 1}</span>
+                                <ChevronDown className={`w-3 h-3 transition-transform ${ordersExpanded ? 'rotate-180' : ''}`} />
+                              </button>
+                            )}
+                            <Link
+                              href={buildTrackHref(primary)}
+                              className="px-3 py-1.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b] text-[11px] font-black shrink-0 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <span>Track</span>
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </Link>
+                          </div>
                         </div>
-                        <p className="text-[11px] text-[#FDEBD3] truncate mt-0.5">
-                          {activeSession.orderType === 'PARCEL' || isParcelLabel(activeSession.tableLabel)
-                            ? '📦 Parcel Order • Live Kitchen Tracking'
-                            : `${formatTableDisplay(activeSession.tableLabel)} • Live Kitchen Tracking`}
-                        </p>
+
+                        {ordersExpanded && activeList.length > 1 && (
+                          <div className="rounded-2xl bg-[#140b20] border border-[#f59e0b]/30 p-2 space-y-1.5 shadow-lg">
+                            {activeList.slice(1).map((extra) => (
+                              <div
+                                key={extra.id}
+                                className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[#1a0f2b] border border-[#2b1942]"
+                              >
+                                <div className="min-w-0">
+                                  <p className="text-[11px] font-black text-white truncate tnum">
+                                    #{extra.orderNumber} • <span className="text-[#f59e0b]">{stageText(extra.fulfilment)}</span>
+                                  </p>
+                                  <p className="text-[10px] text-[#9B92A6] truncate">
+                                    {extra.orderType === 'PARCEL' || isParcelLabel(extra.tableLabel)
+                                      ? 'Parcel Order'
+                                      : formatTableDisplay(extra.tableLabel)}
+                                    {extra.totalPaise ? ` • ${formatPaise(extra.totalPaise)}` : ''}
+                                  </p>
+                                </div>
+                                <Link
+                                  href={buildTrackHref(extra)}
+                                  className="px-2.5 py-1 rounded-lg bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b] text-[10px] font-black shrink-0 inline-flex items-center gap-0.5"
+                                >
+                                  <span>Track</span>
+                                  <ChevronRight className="w-3 h-3" />
+                                </Link>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                    <Link
-                      href={`/order/${slug}/confirmation/${activeSession.orderId}?accessToken=${encodeURIComponent(activeSession.accessToken || '')}${activeSession.tableLabel ? `&table=${encodeURIComponent(activeSession.tableLabel)}` : ''}`}
-                      className="px-3 py-1.5 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b] text-[11px] font-black shrink-0 transition-colors inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <span>Track</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </Link>
-                  </div>
-                ) : liveOrder ? (
-                  <button
-                    type="button"
-                    onClick={() => setCartOpen(true)}
-                    className="w-full p-3 rounded-[20px] bg-[#2D1148] text-white flex items-center justify-between shadow-[0_10px_24px_rgba(45,17,72,0.2)] cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-[#E89223]/20 flex items-center justify-center shrink-0">
-                        <ChefHat className="w-4 h-4 text-[#E89223]" />
-                      </div>
-                      <div className="text-left min-w-0">
-                        <p className="text-xs font-bold truncate tnum">
-                          Order #{liveOrder.id} • {liveOrder.table}
-                        </p>
-                        <p className="text-[11px] text-[#FDEBD3]">
-                          {liveOrder.stage === 0 ? 'Preparing in Tandoor' : liveOrder.stage === 1 ? 'Plating' : 'Ready to Serve'}
-                        </p>
-                      </div>
-                    </div>
-                    <span className="text-[11px] font-bold text-[#E89223] inline-flex items-center gap-0.5 shrink-0">
-                      Track <ChevronRight className="w-3.5 h-3.5" />
-                    </span>
-                  </button>
-                ) : null}
+                    );
+                  }
+
+                  if (liveOrder) {
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setCartOpen(true)}
+                        className="w-full p-3 rounded-[20px] bg-[#2D1148] text-white flex items-center justify-between shadow-[0_10px_24px_rgba(45,17,72,0.2)] cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-xl bg-[#E89223]/20 flex items-center justify-center shrink-0">
+                            <ChefHat className="w-4 h-4 text-[#E89223]" />
+                          </div>
+                          <div className="text-left min-w-0">
+                            <p className="text-xs font-bold truncate tnum">
+                              Order #{liveOrder.id} • {liveOrder.table}
+                            </p>
+                            <p className="text-[11px] text-[#FDEBD3]">
+                              {liveOrder.stage === 0 ? 'Preparing in Tandoor' : liveOrder.stage === 1 ? 'Plating' : 'Ready to Serve'}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-bold text-[#E89223] inline-flex items-center gap-0.5 shrink-0">
+                          Track <ChevronRight className="w-3.5 h-3.5" />
+                        </span>
+                      </button>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
 
               {/* Sticky Search, Category Strip & Filter Header */}
@@ -2238,21 +2455,18 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                                   className="flex flex-col items-center shrink-0"
                                 >
                                   <div className="relative w-24 h-24 sm:w-28 sm:h-28">
-                                    <img
+                                    <LazyImage
                                       src={dish.image}
+                                      fallbackSrc={FALLBACK_FOOD_IMG}
                                       alt={dish.name}
                                       width={112}
                                       height={112}
-                                      decoding="async"
-                                      referrerPolicy="no-referrer"
+                                      priority={group === displayedMenuGroups[0] && dishes.indexOf(dish) < 4}
                                       onClick={() => dish.available !== false && openCustomization(dish)}
-                                      onError={(e) => {
-                                        e.currentTarget.src = FALLBACK_FOOD_IMG;
-                                      }}
-                                      className={`w-full h-full rounded-2xl object-cover border border-white/5 shadow-md ${
+                                      wrapperClassName="w-full h-full rounded-2xl border border-white/5 shadow-md"
+                                      className={`w-full h-full rounded-2xl object-cover ${
                                         dish.available === false ? 'opacity-50 grayscale cursor-not-allowed' : 'cursor-pointer'
                                       }`}
-                                      loading="lazy"
                                     />
                                     <div className="absolute -bottom-3 left-1/2 -translate-x-1/2 z-10">
                                       {dish.available === false ? (
@@ -2313,21 +2527,18 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                 {effectiveVisibleCount < activeMenuGroups.length && !isFilteredOrSearching && (
                   <div
                     ref={sentinelRef}
-                    className="pt-4 pb-8 flex flex-col items-center justify-center gap-2.5"
+                    className="pt-2 pb-8 space-y-3"
                   >
-                    <div className="flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#140b20] border border-[#2b1942] shadow-sm">
-                      <div className="w-3.5 h-3.5 border-2 border-[#f59e0b] border-t-transparent rounded-full animate-spin shrink-0" />
-                      <span className="text-[11.5px] font-bold text-[#cfc5db] tracking-wide">
-                        Revealing royal sections ({effectiveVisibleCount} of {activeMenuGroups.length})
-                      </span>
+                    <MenuDishSkeletonRows count={2} />
+                    <div className="flex items-center justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setVisibleGroupCount(activeMenuGroups.length)}
+                        className="px-4 py-1.5 rounded-full bg-[#140b20] border border-[#2b1942] text-[11px] font-bold text-[#f59e0b] hover:text-[#fbbf24] cursor-pointer"
+                      >
+                        Load all {activeMenuGroups.length} sections now
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setVisibleGroupCount(activeMenuGroups.length)}
-                      className="text-[11px] font-bold text-[#f59e0b] hover:text-[#fbbf24] underline cursor-pointer"
-                    >
-                      Load all sections now
-                    </button>
                   </div>
                 )}
 
@@ -2488,6 +2699,111 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                 onLogout={handleLoyaltyLogout}
                 compact
               />
+
+              {/* Multi-Order Live Tracking & History Card */}
+              <section className="rounded-[22px] bg-[#140b20] border border-[#2b1942] p-4 shadow-lg space-y-3 text-white">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <History className="w-4 h-4 text-[#f59e0b]" />
+                    <span className="text-[12px] font-black uppercase tracking-wider text-white">
+                      Your Orders &amp; Live Tracking
+                    </span>
+                  </div>
+                  {loyaltyCustomer && (
+                    <Link
+                      href={`/order/${slug}/loyalty`}
+                      className="text-[11px] font-bold text-[#f59e0b] hover:underline"
+                    >
+                      All History →
+                    </Link>
+                  )}
+                </div>
+
+                {loyaltyCustomer ? (
+                  customerOrders.length > 0 ? (
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
+                      {customerOrders.slice(0, 10).map((o) => {
+                        const st = (o.fulfilment || '').toUpperCase();
+                        const isDone = st === 'SERVED' || st === 'COMPLETED';
+                        const isCancelled = st === 'CANCELLED';
+                        const isActive = !isDone && !isCancelled;
+                        const label =
+                          st === 'RECEIVED' ? 'Received' :
+                          st === 'ACCEPTED' ? 'Confirmed' :
+                          st === 'PREPARING' ? 'In Kitchen' :
+                          st === 'READY' ? 'Ready' :
+                          isDone ? 'Served' :
+                          isCancelled ? 'Cancelled' : o.fulfilment;
+                        return (
+                          <div
+                            key={o.id}
+                            className={`p-3 rounded-2xl bg-[#180e28] border flex items-center justify-between gap-2.5 ${isActive ? 'border-[#f59e0b]/45' : 'border-[#2b1942]'}`}
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono text-xs font-black text-white tnum">
+                                  #{o.orderNumber}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase inline-flex items-center gap-1 ${
+                                    isActive
+                                      ? 'bg-[#f59e0b]/20 text-[#f59e0b] border border-[#f59e0b]/40'
+                                      : isCancelled
+                                      ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                                      : 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                                  }`}
+                                >
+                                  {isActive && <span className="w-1.5 h-1.5 rounded-full bg-[#f59e0b] animate-pulse" />}
+                                  {label}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-[#9B92A6] truncate">
+                                {o.items?.map((it) => `${it.quantity}x ${it.itemName}`).join(', ') || 'Order items'}
+                              </p>
+                              <p className="text-[10.5px] text-[#cfc5db] font-bold tnum">
+                                {formatPaise(o.totalPaise)}
+                                {o.tableLabel ? ` • ${isParcelLabel(o.tableLabel) ? 'Parcel' : formatTableDisplay(o.tableLabel)}` : ''}
+                              </p>
+                            </div>
+                            <Link
+                              href={`/order/${slug}/confirmation/${o.id}`}
+                              className={`px-3 py-1.5 rounded-xl text-[11px] font-black shrink-0 inline-flex items-center gap-1 transition-colors ${
+                                isActive
+                                  ? 'bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b]'
+                                  : 'bg-[#211338] hover:bg-[#2c194b] text-[#f59e0b] border border-[#f59e0b]/30'
+                              }`}
+                            >
+                              <span>{isActive ? 'Track' : 'Status'}</span>
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </Link>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#8e829c]">
+                      No orders found on this mobile number yet. Place your first order from the Menu!
+                    </p>
+                  )
+                ) : (
+                  <div className="space-y-2.5">
+                    <p className="text-xs text-[#9B92A6] leading-relaxed">
+                      Placed multiple orders or switched devices? Log in with the same mobile number to view and track live status of all your orders.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoyaltyModalOpen(true);
+                        setLoyaltyStep('phone');
+                        setLoyaltyError('');
+                      }}
+                      className="w-full h-10 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b] text-xs font-black transition-colors cursor-pointer"
+                    >
+                      Login with Mobile to Track Orders →
+                    </button>
+                  </div>
+                )}
+              </section>
 
               <section className="rounded-[22px] bg-[#140b20] border border-[#2b1942] p-4 shadow-lg space-y-3 text-white">
                 <div className="flex items-center justify-between">
@@ -2700,7 +3016,7 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
               )}
             </div>
             <span className="text-[10.5px] font-extrabold text-[#f59e0b]">
-              Order {cartSummary.grandTotal > 0 ? `• ₹${cartSummary.grandTotal}` : ''}
+              Order {cartSummary.grandTotalPaise > 0 ? `• ₹${cartSummary.grandTotalDisplay}` : ''}
             </span>
           </button>
         </nav>
@@ -2804,9 +3120,9 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                 </button>
               </div>
 
-              {/* Table Grid & Custom Table No. Input */}
+              {/* Configured Table Grid (Dine-In) */}
               {orderType === 'DINE_IN' && (
-                <div className="space-y-3">
+                <div className="space-y-2">
                   <div className="grid grid-cols-3 gap-2 max-h-[210px] overflow-y-auto no-scrollbar">
                     {(availableTables.length > 0
                       ? availableTables.map((t) => ({
@@ -2830,11 +3146,17 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                             if (pendingPlaceAfterTable) {
                               setPendingPlaceAfterTable(false);
                               setTimeout(() => {
-                                if (!loyaltyCustomer) {
+                                const hasRealName = Boolean(
+                                  (loyaltyCustomer && isValidGuestName(loyaltyCustomer.name)) || isValidGuestName(loyaltyName)
+                                );
+                                if (!loyaltyCustomer || !hasRealName) {
+                                  if (loyaltyCustomer?.phone && !loyaltyPhone) {
+                                    setLoyaltyPhone(loyaltyCustomer.phone);
+                                  }
                                   setLoyaltyModalOpen(true);
                                   setLoyaltyPendingOrder(true);
                                   setLoyaltyStep('phone');
-                                  setLoyaltyError('');
+                                  setLoyaltyError(loyaltyCustomer && !hasRealName ? 'Please enter your name before placing the order.' : '');
                                 } else {
                                   executePlaceOrder();
                                 }
@@ -2855,44 +3177,6 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                         </button>
                       );
                     })}
-                  </div>
-
-                  {/* Custom Table Number Input */}
-                  <div className="flex items-center gap-2 pt-1 border-t border-[#2b1942]">
-                    <input
-                      type="text"
-                      value={customTableInput}
-                      onChange={(e) => setCustomTableInput(e.target.value)}
-                      placeholder="Custom Table No. (e.g. 16, VIP)"
-                      maxLength={20}
-                      className="flex-1 h-10 px-3.5 rounded-xl bg-[#180e28] border border-[#2b1942] focus:border-[#f59e0b] text-xs text-white placeholder-[#796d8a] outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const clean = customTableInput.trim();
-                        if (!clean) return;
-                        const formatted = /^\d+$/.test(clean) ? `Table ${clean.padStart(2, '0')}` : clean;
-                        setCustomTableInput('');
-                        applyDiningChoice('DINE_IN', formatted, true);
-                        if (pendingPlaceAfterTable) {
-                          setPendingPlaceAfterTable(false);
-                          setTimeout(() => {
-                            if (!loyaltyCustomer) {
-                              setLoyaltyModalOpen(true);
-                              setLoyaltyPendingOrder(true);
-                              setLoyaltyStep('phone');
-                              setLoyaltyError('');
-                            } else {
-                              executePlaceOrder();
-                            }
-                          }, 150);
-                        }
-                      }}
-                      className="h-10 px-4 rounded-xl bg-[#f59e0b] hover:bg-[#d97706] text-[#140b20] text-xs font-black cursor-pointer transition-colors"
-                    >
-                      Set Table
-                    </button>
                   </div>
                 </div>
               )}
@@ -3517,9 +3801,11 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                       {appliedCouponCode && (
                         <div className="flex items-center justify-between text-[11px] pt-1 border-t border-[#2b1942]">
                           <span className="font-bold text-emerald-400">
-                            {cartSummary.couponDiscount > 0
-                              ? `${appliedCouponCode} applied — Saving ₹${cartSummary.couponDiscount}`
-                              : `${appliedCouponCode} saved (add more to meet min order)`}
+                            {cartSummary.couponDiscountPaise > 0
+                              ? `${appliedCouponCode} applied — Saving ₹${cartSummary.couponDiscountDisplay}`
+                              : cartSummary.activeCouponObj?.dineInOnly && orderType === 'PARCEL'
+                                ? `${appliedCouponCode} applies to Dine-In table orders only`
+                                : `${appliedCouponCode} saved (add ₹${Math.max(1, Math.ceil(((cartSummary.activeCouponObj?.minOrderPaise ?? 0) - cartSummary.subtotalPaise) / 100))} more to unlock)`}
                           </span>
                           <button
                             type="button"
@@ -3592,27 +3878,27 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                           ₹{cartSummary.subtotal}
                         </span>
                       </div>
-                      {cartSummary.couponDiscount > 0 && (
+                      {cartSummary.couponDiscountPaise > 0 && (
                         <div className="flex justify-between text-emerald-400 font-bold">
                           <span>Coupon ({appliedCouponCode})</span>
-                          <span>-₹{cartSummary.couponDiscount}</span>
+                          <span>−₹{cartSummary.couponDiscountDisplay}</span>
                         </div>
                       )}
-                      {cartSummary.pointsDiscount > 0 && (
+                      {cartSummary.pointsDiscountPaise > 0 && (
                         <div className="flex justify-between text-emerald-400 font-bold">
-                          <span>Royal Rewards Credit</span>
-                          <span>-₹{cartSummary.pointsDiscount}</span>
+                          <span>Royal Rewards Credit (50 PTS)</span>
+                          <span>−₹{cartSummary.pointsDiscountDisplay}</span>
                         </div>
                       )}
                       <div className="flex justify-between text-[#8e829c]">
                         <span>GST (5%)</span>
                         <span className="font-semibold text-white">
-                          ₹{cartSummary.gst}
+                          ₹{cartSummary.gstDisplay}
                         </span>
                       </div>
                       <div className="flex justify-between text-[15px] font-black text-white pt-2.5 border-t border-[#2b1942]">
                         <span>Grand Total</span>
-                        <span className="text-[#f59e0b]">₹{cartSummary.grandTotal}</span>
+                        <span className="text-[#f59e0b]">₹{cartSummary.grandTotalDisplay}</span>
                       </div>
                     </div>
                   </div>
@@ -3632,19 +3918,19 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                       ) : orderType === 'PARCEL' ? (
                         <>
                           <Package className="w-4 h-4 text-[#140b20]" />
-                          <span>Place Parcel Order • ₹{cartSummary.grandTotal}</span>
+                          <span>Place Parcel Order • ₹{cartSummary.grandTotalDisplay}</span>
                         </>
                       ) : selectedTable ? (
                         <>
                           <CheckCircle2 className="w-4 h-4 text-[#140b20]" />
-                          <span>Place {formatTableDisplay(selectedTable)} Order • ₹{cartSummary.grandTotal}</span>
+                          <span>Place {formatTableDisplay(selectedTable)} Order • ₹{cartSummary.grandTotalDisplay}</span>
                         </>
                       ) : (
-                        <span>Select Table / Parcel &amp; Order • ₹{cartSummary.grandTotal}</span>
+                        <span>Select Table / Parcel &amp; Order • ₹{cartSummary.grandTotalDisplay}</span>
                       )}
                     </button>
                     <Link
-                      href={`/order/${slug}/checkout?table=${encodeURIComponent(orderType === 'PARCEL' ? 'Parcel' : selectedTable)}&orderType=${orderType}${token && orderType !== 'PARCEL' ? `&token=${encodeURIComponent(token)}` : ''}`}
+                      href={`/order/${slug}/checkout?table=${encodeURIComponent(orderType === 'PARCEL' ? 'Parcel' : selectedTable)}&orderType=${orderType}${token && orderType !== 'PARCEL' ? `&token=${encodeURIComponent(token)}` : ''}${appliedCouponCode ? `&coupon=${encodeURIComponent(appliedCouponCode)}` : ''}${redeemPoints ? '&vip50=1' : ''}`}
                       onClick={() => setCartOpen(false)}
                       className="w-full py-2 text-center text-[12px] font-bold text-[#f59e0b]/80 hover:text-[#f59e0b] transition-colors block"
                     >
@@ -3719,6 +4005,79 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                         </p>
                       </div>
                     </div>
+
+                    {customerOrders.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between px-0.5">
+                          <span className="text-[11px] font-black uppercase tracking-wider text-white flex items-center gap-1.5">
+                            <History className="w-3.5 h-3.5 text-[#f59e0b]" />
+                            Your Orders ({customerOrders.length})
+                          </span>
+                          <Link
+                            href={`/order/${slug}/loyalty`}
+                            onClick={() => setLoyaltyModalOpen(false)}
+                            className="text-[11px] font-bold text-[#f59e0b] hover:underline"
+                          >
+                            Full History →
+                          </Link>
+                        </div>
+                        <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                          {customerOrders.slice(0, 8).map((o) => {
+                            const st = (o.fulfilment || '').toUpperCase();
+                            const isDone = st === 'SERVED' || st === 'COMPLETED';
+                            const isCancelled = st === 'CANCELLED';
+                            const isActive = !isDone && !isCancelled;
+                            const label =
+                              st === 'RECEIVED' ? 'Received' :
+                              st === 'ACCEPTED' ? 'Confirmed' :
+                              st === 'PREPARING' ? 'In Kitchen' :
+                              st === 'READY' ? 'Ready' :
+                              isDone ? 'Served' :
+                              isCancelled ? 'Cancelled' : o.fulfilment;
+                            return (
+                              <div
+                                key={o.id}
+                                className={`p-2.5 rounded-2xl bg-[#1a0a2e] border flex items-center justify-between gap-2 ${isActive ? 'border-[#f59e0b]/40' : 'border-[#2b1942]'}`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono text-[11px] font-black text-white tnum">
+                                      #{o.orderNumber}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                                        isActive
+                                          ? 'bg-[#f59e0b]/20 text-[#f59e0b]'
+                                          : isCancelled
+                                          ? 'bg-rose-500/15 text-rose-400'
+                                          : 'bg-emerald-500/15 text-emerald-400'
+                                      }`}
+                                    >
+                                      {label}
+                                    </span>
+                                  </div>
+                                  <p className="text-[10.5px] text-[#9B92A6] truncate mt-0.5 tnum">
+                                    {formatPaise(o.totalPaise)} • {o.items?.map((it) => `${it.quantity}x ${it.itemName}`).join(', ')}
+                                  </p>
+                                </div>
+                                <Link
+                                  href={`/order/${slug}/confirmation/${o.id}`}
+                                  onClick={() => setLoyaltyModalOpen(false)}
+                                  className={`px-2.5 py-1.5 rounded-xl text-[10.5px] font-black shrink-0 inline-flex items-center gap-0.5 ${
+                                    isActive
+                                      ? 'bg-[#f59e0b] text-[#07030b]'
+                                      : 'bg-[#2b1942] text-[#f59e0b]'
+                                  }`}
+                                >
+                                  <span>{isActive ? 'Track' : 'View'}</span>
+                                  <ChevronRight className="w-3 h-3" />
+                                </Link>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                     {royalPoints >= 50 && (
                       <button
                         onClick={() => { setRedeemPoints((r) => !r); setLoyaltyModalOpen(false); setCartOpen(true); showToast(redeemPoints ? 'Royal Points removed' : '₹50 Royal Points credit activated!'); }}
@@ -3735,20 +4094,22 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                     </button>
                   </div>
                 ) : (
-                  /* ── PHONE ENTRY VIEW ── */
+                  /* ── PHONE + MANDATORY NAME ENTRY VIEW ── */
                   <div className="space-y-3.5">
                     <div>
-                      <label className="block text-[11px] font-bold text-[#9B92A6] mb-1.5 tracking-wide uppercase">Your Name (optional)</label>
+                      <label className="block text-[11px] font-bold text-amber-200 mb-1.5 tracking-wide uppercase">Your Name *</label>
                       <input
                         type="text"
+                        required
                         value={loyaltyName}
-                        onChange={(e) => setLoyaltyName(e.target.value)}
-                        placeholder="e.g. Rajan Sharma"
+                        onChange={(e) => { setLoyaltyName(e.target.value); setLoyaltyError(''); }}
+                        placeholder="e.g. Aman Kumar"
+                        maxLength={80}
                         className="w-full h-12 px-4 rounded-2xl bg-[#180e28] border border-[#2b1942] text-white text-[13px] font-medium placeholder-[#4a3a60] focus:outline-none focus:ring-2 focus:ring-[#f59e0b]/30 focus:border-[#f59e0b]/50 transition-colors"
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-bold text-[#9B92A6] mb-1.5 tracking-wide uppercase">Mobile Number *</label>
+                      <label className="block text-[11px] font-bold text-amber-200 mb-1.5 tracking-wide uppercase">Mobile Number *</label>
                       <div className="flex items-center gap-2">
                         <div className="h-12 w-14 rounded-2xl bg-[#180e28] border border-[#2b1942] flex items-center justify-center text-[12px] font-bold text-[#9B92A6] shrink-0">+91</div>
                         <input
@@ -3771,26 +4132,18 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
                     )}
                     <button
                       onClick={handleLoyaltyPhoneSubmit}
-                      disabled={loyaltyLoading || loyaltyPhone.length < 10}
+                      disabled={loyaltyLoading || loyaltyPhone.length < 10 || !isValidGuestName(loyaltyName)}
                       className="w-full h-12 rounded-2xl bg-[#f59e0b] text-[#07030b] font-black text-[13.5px] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-all shadow-[0_8px_20px_rgba(245,158,11,0.3)] active:scale-[0.98]"
                     >
                       {loyaltyLoading ? (
                         <span className="flex items-center justify-center gap-2">
                           <span className="w-4 h-4 border-2 border-[#07030b]/30 border-t-[#07030b] rounded-full animate-spin" />
-                          Logging in…
+                          Saving details…
                         </span>
-                      ) : loyaltyPendingOrder ? 'Login & Place Order →' : 'Login to Royal Points →'}
+                      ) : loyaltyPendingOrder ? 'Continue & Place Order →' : 'Login to Royal Points →'}
                     </button>
-                    {loyaltyPendingOrder && (
-                      <button
-                        onClick={() => { setLoyaltyModalOpen(false); setLoyaltyPendingOrder(false); executePlaceOrder(); }}
-                        className="w-full h-10 rounded-2xl border border-[#2b1942] text-[#9B92A6] text-[12px] font-bold cursor-pointer hover:border-[#f59e0b]/30 transition-colors"
-                      >
-                        Skip & Place Order without Points
-                      </button>
-                    )}
                     <p className="text-center text-[10.5px] text-[#4a3a60]">
-                      No OTP needed · Instant login · Your data stays private
+                      Your name &amp; mobile help staff serve your order quickly
                     </p>
                   </div>
                 )}
@@ -4067,10 +4420,20 @@ function MainApp({ initialItems = [], initialCategories = [] }: MenuClientProps)
   );
 }
 
-export default function MenuClient({ initialItems = [], initialCategories = [] }: MenuClientProps) {
+export default function MenuClient({
+  initialItems = [],
+  initialCategories = [],
+  initialTables = [],
+  initialTable = null,
+}: MenuClientProps) {
   return (
-    <Suspense fallback={<div className="min-h-screen bg-[#07030b]" />}>
-      <MainApp initialItems={initialItems} initialCategories={initialCategories} />
+    <Suspense fallback={<MenuPageSkeleton />}>
+      <MainApp
+        initialItems={initialItems}
+        initialCategories={initialCategories}
+        initialTables={initialTables}
+        initialTable={initialTable}
+      />
     </Suspense>
   );
 }

@@ -30,6 +30,7 @@ import {
   loyaltyResendSchema,
   loyaltyPhoneLoginSchema,
 } from '@/lib/loyalty/validation'
+import { isGenericGuestName, isValidGuestName } from '@/lib/ordering/rules.mjs'
 
 // GET /api/public/loyalty/auth — current customer session + loyalty summary.
 export async function GET(request: NextRequest) {
@@ -121,7 +122,17 @@ export async function POST(request: NextRequest) {
       if (!phone) {
         return NextResponse.json({ error: 'Enter a valid 10-digit Indian mobile number starting with 6, 7, 8 or 9.' }, { status: 400 })
       }
-      const requestedName = typeof parsed.data.name === 'string' && parsed.data.name.trim() ? parsed.data.name.trim().slice(0, 80) : ''
+      const requestedName =
+        typeof parsed.data.name === 'string' && parsed.data.name.trim()
+          ? parsed.data.name.trim().slice(0, 80)
+          : ''
+      const existingAccount = await getCustomerAccount(phone)
+      if ((!existingAccount || isGenericGuestName(existingAccount.name)) && !isValidGuestName(requestedName)) {
+        return NextResponse.json(
+          { error: 'Please enter your full name along with your mobile number.', code: 'NAME_REQUIRED' },
+          { status: 400 }
+        )
+      }
       const account = await getOrCreateCustomerAccount({ phone, name: requestedName })
       if (account.status === 'suspended') {
         return NextResponse.json({ error: 'This account is currently suspended. Please speak to staff.', code: 'SUSPENDED' }, { status: 403 })

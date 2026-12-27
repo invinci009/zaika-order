@@ -29,10 +29,15 @@ export interface PrintableOrder {
   refundedPaise?: number
   paymentStatus: string
   createdAt: string
+  coupon?: {
+    code: string
+    title?: string
+    discountPaise: number
+  } | null
   loyalty?: {
     rewardName?: string | null
     discountPaise?: number
-  }
+  } | null
 }
 
 export interface PrinterPrefs {
@@ -412,10 +417,11 @@ function resolveTotals(o: PrintableOrder) {
       : itemsSum > 0
       ? itemsSum
       : o.totalPaise
+  const couponDiscountPaise = o.coupon?.discountPaise || 0
   const discountPaise = o.loyalty?.discountPaise || 0
   const taxPaise = typeof o.taxPaise === 'number' ? o.taxPaise : 0
   const chargePaise = typeof o.chargePaise === 'number' ? o.chargePaise : 0
-  return { subtotalPaise, discountPaise, taxPaise, chargePaise }
+  return { subtotalPaise, couponDiscountPaise, discountPaise, taxPaise, chargePaise }
 }
 
 /**
@@ -514,10 +520,13 @@ export function generateEscPosTicket(
   }
 
   if (!isKitchen) {
-    const { subtotalPaise, discountPaise, taxPaise, chargePaise } = resolveTotals(o)
+    const { subtotalPaise, couponDiscountPaise, discountPaise, taxPaise, chargePaise } = resolveTotals(o)
     row('Subtotal', moneyAscii(subtotalPaise))
+    if (couponDiscountPaise > 0) {
+      row(`Coupon (${o.coupon?.code || 'PROMO'})`, `-${moneyAscii(couponDiscountPaise)}`)
+    }
     if (discountPaise > 0) {
-      row(o.loyalty?.rewardName ? `Reward (${o.loyalty.rewardName})` : 'Discount', `-${moneyAscii(discountPaise)}`)
+      row(o.loyalty?.rewardName ? `Reward (${o.loyalty.rewardName})` : 'Loyalty Credit', `-${moneyAscii(discountPaise)}`)
     }
     if (taxPaise > 0) row('GST', moneyAscii(taxPaise))
     if (chargePaise > 0) row('Charges', moneyAscii(chargePaise))
@@ -563,7 +572,7 @@ export function buildThermalPrintHtml(
   const is58 = paperWidth === '58mm'
   const pageSize = is58 ? '58mm auto' : '80mm auto'
   const printableWidth = is58 ? '48mm' : '72mm'
-  const { subtotalPaise, discountPaise, taxPaise, chargePaise } = resolveTotals(o)
+  const { subtotalPaise, couponDiscountPaise, discountPaise, taxPaise, chargePaise } = resolveTotals(o)
 
   const itemsHtml = (o.items || [])
     .map((it) => {
@@ -688,6 +697,13 @@ export function buildThermalPrintHtml(
         ? `
       <div class="totals-block" style="font-size:${is58 ? '11px' : '11.5px'};font-weight:700;margin-top:4px;">
         <div class="row"><span>Subtotal</span><span>${formatPaise(subtotalPaise)}</span></div>
+        ${
+          couponDiscountPaise > 0
+            ? `<div class="row"><span>Coupon (${escapeHtml(o.coupon?.code || 'PROMO')})</span><span>-${formatPaise(
+                couponDiscountPaise
+              )}</span></div>`
+            : ''
+        }
         ${
           discountPaise > 0
             ? `<div class="row"><span>${escapeHtml(

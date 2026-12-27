@@ -18,7 +18,72 @@ import {
   Sparkles,
   Sliders,
   Phone,
+  Volume2,
+  Play,
 } from 'lucide-react'
+import { useOrderAnnouncer } from './OrderAnnouncerContext'
+
+const TEST_VOICE_PRESETS = [
+  {
+    id: '5',
+    name: 'Table 5 (2 बटर नान, 1 पनीर)',
+    table: '5',
+    items: [
+      { itemName: 'बटर नान', quantity: 2 },
+      { itemName: 'पनीर टिक्का', quantity: 1 },
+    ],
+  },
+  {
+    id: '12',
+    name: 'Table 12 (1 दाल मखनी, 4 रोटी)',
+    table: '12',
+    items: [
+      { itemName: 'दाल मखनी', quantity: 1 },
+      { itemName: 'तंदूरी रोटी', quantity: 4 },
+    ],
+  },
+  {
+    id: '1',
+    name: 'Table 1 (1 चाय, 2 समोसा)',
+    table: '1',
+    items: [
+      { itemName: 'मसाला चाय', quantity: 1 },
+      { itemName: 'समोसा', quantity: 2 },
+    ],
+  },
+  {
+    id: '25',
+    name: 'Table 25 (3 वेज बिरयानी)',
+    table: '25',
+    items: [{ itemName: 'वेज बिरयानी', quantity: 3 }],
+  },
+  {
+    id: 'VIP',
+    name: 'VIP Table (फुल कॉम्बो)',
+    table: 'VIP',
+    items: [
+      { itemName: 'शाही पनीर', quantity: 1 },
+      { itemName: 'दाल मखनी', quantity: 1 },
+      { itemName: 'गार्लिक नान', quantity: 4 },
+    ],
+  },
+  {
+    id: 'Counter',
+    name: 'Counter (1 कोल्ड कॉफ़ी)',
+    table: 'Counter',
+    items: [{ itemName: 'कोल्ड कॉफ़ी', quantity: 1 }],
+  },
+  {
+    id: 'Parcel',
+    name: 'Parcel (पार्सल: 2 बटर नान, 1 पनीर टिक्का)',
+    table: 'Parcel',
+    orderType: 'PARCEL' as const,
+    items: [
+      { itemName: 'बटर नान', quantity: 2 },
+      { itemName: 'पनीर टिक्का', quantity: 1 },
+    ],
+  },
+]
 
 export interface BusinessSettings {
   id: string
@@ -44,6 +109,14 @@ export default function SettingsTab({
 }: SettingsTabProps) {
   // Navigation section toggle
   const [activeSection, setActiveSection] = useState<'profile' | 'security'>('profile')
+  const { testVoice, isAnnouncing, isVoiceEnabled, toggleVoice } = useOrderAnnouncer()
+  const [selectedPresetId, setSelectedPresetId] = useState('5')
+  const currentPreset =
+    TEST_VOICE_PRESETS.find((p) => p.id === selectedPresetId) || TEST_VOICE_PRESETS[0]
+  const handleTestVoice = () => {
+    const presetOrderType = 'orderType' in currentPreset ? currentPreset.orderType : undefined
+    void testVoice(currentPreset.table, currentPreset.items, presetOrderType)
+  }
 
   // Restaurant Profile state
   const [name, setName] = useState(business.name)
@@ -376,6 +449,59 @@ export default function SettingsTab({
             </CardFooter>
           </Card>
         </form>
+      )}
+
+      {/* Voice Announcement Testing Card (moved from top bar into Settings) */}
+      {activeSection === 'profile' && (
+        <Card className="border-slate-800 bg-slate-900/60 backdrop-blur-xl">
+          <CardHeader className="pb-4 border-b border-slate-800">
+            <CardTitle className="text-sm font-bold text-white flex items-center justify-between gap-2 flex-wrap">
+              <span className="flex items-center gap-2">
+                <Volume2 className="w-4 h-4 text-amber-500" />
+                Hindi Voice Order Announcement Test (आवाज़ टेस्ट)
+              </span>
+              <button
+                type="button"
+                onClick={() => toggleVoice()}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
+                  isVoiceEnabled
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-400'
+                }`}
+              >
+                {isVoiceEnabled ? 'Hindi Voice ON' : 'Muted'}
+              </button>
+            </CardTitle>
+            <CardDescription className="text-xs text-slate-400">
+              Preview how incoming table and parcel orders sound on your counter speaker.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="pt-5">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <select
+                value={selectedPresetId}
+                onChange={(e) => setSelectedPresetId(e.target.value)}
+                className="flex-1 h-10 rounded-xl bg-slate-950/70 border border-slate-800 text-xs font-medium text-slate-200 px-3 focus:outline-none focus:border-amber-500 cursor-pointer"
+                title="Select sample order with items for test"
+              >
+                {TEST_VOICE_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id} className="bg-slate-900 text-slate-200">
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                onClick={handleTestVoice}
+                disabled={isAnnouncing}
+                className="bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 hover:brightness-110 text-slate-950 font-black text-xs h-10 px-5 rounded-xl cursor-pointer inline-flex items-center gap-2 shrink-0"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>{isAnnouncing ? 'Announcing…' : 'Test Voice (आवाज़ टेस्ट)'}</span>
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       {/* SECTION 2: SECURITY & PASSWORD */}

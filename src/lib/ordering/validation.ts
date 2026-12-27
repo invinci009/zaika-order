@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isValidGuestName } from './rules.mjs'
 
 // ==============================================================================
 // Ordering request validation (shared client/server).
@@ -141,7 +142,12 @@ export const orderCreateSchema = z.object({
   orderType: z.enum(['DINE_IN', 'PARCEL']).optional(),
   tableToken: z.string().min(1).max(200).nullable().optional(),
   tableLabel: z.string().max(40).nullable().optional(),
-  customerName: z.string().min(1).max(100),
+  customerName: z
+    .string()
+    .trim()
+    .min(2, 'Please enter your name')
+    .max(100)
+    .refine((val) => isValidGuestName(val), 'Please enter your real name'),
   customerPhone: phoneInputSchema,
   notes: z.string().max(280).optional(),
   idempotencyKey: z.string().uuid(),
@@ -150,7 +156,9 @@ export const orderCreateSchema = z.object({
   confirmUpdatedTotal: z.boolean().optional(),
   existingOrderId: z.string().min(1).max(100).optional(),
   activeOrderAccessToken: z.string().min(1).max(200).optional(),
-  /** Checkout reward redemption — validated and applied server-side only. */
+  /** Checkout coupon code & reward redemption — validated and applied server-side only. */
+  couponCode: z.string().trim().max(32).optional(),
+  redeemRoyalPoints: z.boolean().optional(),
   redeemRewardId: z.string().max(100).optional(),
   items: orderLineSchema.array().min(1).max(30),
 })

@@ -1,6 +1,7 @@
 'use client'
 
 import React from 'react'
+import Link from 'next/link'
 import {
   Crown,
   X,
@@ -15,7 +16,7 @@ import {
   ChevronRight,
   CheckCircle2,
 } from 'lucide-react'
-import { formatPaise } from '@/lib/ordering/rules.mjs'
+import { formatPaise, isValidGuestName } from '@/lib/ordering/rules.mjs'
 
 export interface CustomerPreviousOrder {
   id: string
@@ -50,6 +51,7 @@ export interface LoyaltyRewardItem {
 export interface VipOrdersHubModalProps {
   isOpen: boolean
   onClose: () => void
+  slug?: string
   loyaltyCustomer: { customerId: string; name?: string; phone: string } | null
   loyaltyPoints: number | null
   previousOrders: CustomerPreviousOrder[]
@@ -72,6 +74,7 @@ export interface VipOrdersHubModalProps {
 export function VipOrdersHubModal({
   isOpen,
   onClose,
+  slug = 'pm-zaika',
   loyaltyCustomer,
   loyaltyPoints,
   previousOrders,
@@ -330,14 +333,28 @@ export function VipOrdersHubModal({
                               </div>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() => handleReorder(order)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-xs transition-all active:scale-95 cursor-pointer"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              <span>Reorder Dishes</span>
-                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <Link
+                                href={`/order/${slug}/confirmation/${order.id}`}
+                                onClick={onClose}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-bold text-xs transition-all active:scale-95 ${
+                                  isPending
+                                    ? 'bg-stone-900 hover:bg-stone-800 text-amber-300 shadow-xs'
+                                    : 'bg-stone-200/80 hover:bg-stone-300 text-stone-800'
+                                }`}
+                              >
+                                <span>{isPending ? 'Track Live' : 'View Status'}</span>
+                                <ChevronRight className="w-3 h-3" />
+                              </Link>
+                              <button
+                                type="button"
+                                onClick={() => handleReorder(order)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-xs transition-all active:scale-95 cursor-pointer"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Reorder</span>
+                              </button>
+                            </div>
                           </div>
                         </div>
                       )
@@ -473,6 +490,21 @@ export function VipOrdersHubModal({
             <div className="space-y-3">
               <div>
                 <label className="text-[11px] font-bold text-stone-700 block mb-1">
+                  Your Name <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  placeholder="e.g. Amanullah"
+                  value={loginName}
+                  onChange={(e) => setLoginName(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-stone-50 border border-stone-300 text-xs font-bold text-stone-900 focus:outline-none focus:border-amber-500 focus:bg-white focus:ring-2 focus:ring-amber-500/20 transition-all"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-stone-700 block mb-1">
                   10-Digit Mobile Number <span className="text-rose-500">*</span>
                 </label>
                 <div className="relative">
@@ -482,14 +514,13 @@ export function VipOrdersHubModal({
                   <input
                     type="tel"
                     maxLength={10}
-                    autoFocus
                     placeholder="98765 43210"
                     value={loginPhone}
                     onChange={(e) => {
                       const val = e.target.value.replace(/\D/g, '').slice(0, 10)
                       setLoginPhone(val)
-                      if (val.length === 10) {
-                        handlePhoneLogin(val, loginName)
+                      if (val.length === 10 && isValidGuestName(loginName)) {
+                        handlePhoneLogin(val, loginName.trim())
                       }
                     }}
                     className="w-full h-11 pl-20 pr-9 rounded-xl bg-stone-50 border border-stone-300 text-sm font-mono font-bold text-stone-900 focus:outline-none focus:border-amber-500 focus:bg-white focus:ring-2 focus:ring-amber-500/20 transition-all"
@@ -498,19 +529,6 @@ export function VipOrdersHubModal({
                     <Loader2 className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-amber-600" />
                   )}
                 </div>
-              </div>
-
-              <div>
-                <label className="text-[11px] font-bold text-stone-700 block mb-1">
-                  Your Name <span className="text-stone-400 font-normal">(Optional)</span>
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Amanullah / Guest"
-                  value={loginName}
-                  onChange={(e) => setLoginName(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl bg-stone-50 border border-stone-300 text-xs font-bold text-stone-900 focus:outline-none focus:border-amber-500 focus:bg-white focus:ring-2 focus:ring-amber-500/20 transition-all"
-                />
               </div>
 
               {loginError && (
@@ -522,8 +540,8 @@ export function VipOrdersHubModal({
 
               <button
                 type="button"
-                onClick={() => handlePhoneLogin(loginPhone, loginName)}
-                disabled={loginLoading || loginPhone.replace(/\D/g, '').length < 10}
+                onClick={() => handlePhoneLogin(loginPhone, loginName.trim())}
+                disabled={loginLoading || loginPhone.replace(/\D/g, '').length < 10 || !isValidGuestName(loginName)}
                 className="w-full py-3 rounded-xl bg-gradient-to-r from-[#0d3b1e] via-[#1a6234] to-[#b45309] hover:brightness-110 disabled:opacity-50 text-white text-xs font-black shadow-md shadow-emerald-950/20 transition-all active:scale-98 cursor-pointer flex items-center justify-center gap-1.5"
               >
                 {loginLoading ? (

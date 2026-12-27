@@ -1,12 +1,14 @@
 import { NextRequest } from 'next/server'
 import { getOrder } from '@/lib/firebase/ordering'
 import { verifyTokenAgainstHash } from '@/lib/ordering/tokens'
+import { getCustomerSession } from '@/lib/loyalty/session'
 import { orderEventEmitter, type OrderStatusEventPayload } from '@/lib/server/orderEvents'
 
 export const dynamic = 'force-dynamic'
 
 // GET /api/public/orders/[id]/events?token=...
 // Real-time Server-Sent Events (SSE) stream for instant sub-second order status updates.
+// Authorizes via per-order access token OR verified customer session cookie for the same phone.
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params
@@ -17,7 +19,16 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!order) {
       return new Response('Order not found', { status: 404 })
     }
-    if (!token || !verifyTokenAgainstHash(token, order.accessTokenHash)) {
+    const hasValidToken = Boolean(token && verifyTokenAgainstHash(token, order.accessTokenHash))
+    let hasMatchingSession = false
+    if (!hasValidToken) {
+      const session = await getCustomerSession(request).catch(() => null)
+      const orderPhoneDigits = (order.customerPhone || '').replace(/\D/g, '').slice(-10)
+      if (session?.verified && orderPhoneDigits.length === 10 && orderPhoneDigits === session.customerId) {
+        hasMatchingSession = true
+      }
+    }
+    if (!hasValidToken && !hasMatchingSession) {
       return new Response('Unauthorized', { status: 403 })
     }
 

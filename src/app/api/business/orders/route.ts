@@ -94,8 +94,10 @@ export async function GET(request: NextRequest) {
         subtotalPaise: o.subtotalPaise,
         taxPaise: o.taxPaise,
         chargePaise: o.chargePaise,
+        discountPaise: o.discountPaise ?? ((o.coupon?.discountPaise ?? 0) + (o.loyalty?.discountPaise ?? 0)),
+        coupon: o.coupon ? { code: o.coupon.code, title: o.coupon.title, discountPaise: o.coupon.discountPaise } : undefined,
         loyalty: o.loyalty
-          ? { rewardName: o.loyalty.rewardName, discountPaise: o.loyalty.discountPaise }
+          ? { rewardName: o.loyalty.rewardName, discountPaise: o.loyalty.discountPaise, pointsUsed: o.loyalty.pointsUsed }
           : undefined,
         fulfilment: o.fulfilment,
         paymentStatus: o.paymentStatus,

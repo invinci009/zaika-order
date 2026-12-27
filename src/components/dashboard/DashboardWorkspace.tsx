@@ -16,26 +16,25 @@ import MobileMenuDrawer from './MobileMenuDrawer'
 import { OrderAnnouncerProvider } from './OrderAnnouncerContext'
 import OrderAnnouncerBar from './OrderAnnouncerBar'
 import { usePwa } from '@/components/pwa/PwaProvider'
+import { DashboardTabSkeleton } from '@/components/ui/SkeletonLoaders'
 
-// Lazy-load heavy secondary dashboard tabs so opening /dashboard downloads only what is active
-const TabSpinner = () => (
-  <div className="py-16 flex items-center justify-center">
-    <div className="w-6 h-6 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
-  </div>
-)
+// Lazy-load heavy secondary dashboard tabs with instant shimmer skeletons
+const TabSkeletonCards = () => <DashboardTabSkeleton variant="cards" />
+const TabSkeletonMetrics = () => <DashboardTabSkeleton variant="metrics" />
+const TabSkeletonList = () => <DashboardTabSkeleton variant="list" />
 
-const CampaignsTab = dynamic(() => import('./CampaignsTab'), { loading: TabSpinner })
-const ResponsesTab = dynamic(() => import('./ResponsesTab'), { loading: TabSpinner })
-const FeedbackTab = dynamic(() => import('./FeedbackTab'), { loading: TabSpinner })
-const MenuTab = dynamic(() => import('./MenuTab'), { loading: TabSpinner })
-const TablesTab = dynamic(() => import('./TablesTab'), { loading: TabSpinner })
-const OrderMenuTab = dynamic(() => import('./OrderMenuTab'), { loading: TabSpinner })
-const OrdersTab = dynamic(() => import('./OrdersTab'), { loading: TabSpinner })
-const KitchenTab = dynamic(() => import('./KitchenTab'), { loading: TabSpinner })
-const ReportsTab = dynamic(() => import('./ReportsTab'), { loading: TabSpinner })
-const SettingsTab = dynamic(() => import('./SettingsTab'), { loading: TabSpinner })
-const CustomersPortalTab = dynamic(() => import('./CustomersPortalTab'), { loading: TabSpinner })
-const LoyaltyTab = dynamic(() => import('./LoyaltyTab'), { loading: TabSpinner })
+const CampaignsTab = dynamic(() => import('./CampaignsTab'), { loading: TabSkeletonCards })
+const ResponsesTab = dynamic(() => import('./ResponsesTab'), { loading: TabSkeletonList })
+const FeedbackTab = dynamic(() => import('./FeedbackTab'), { loading: TabSkeletonList })
+const MenuTab = dynamic(() => import('./MenuTab'), { loading: TabSkeletonList })
+const TablesTab = dynamic(() => import('./TablesTab'), { loading: TabSkeletonCards })
+const OrderMenuTab = dynamic(() => import('./OrderMenuTab'), { loading: TabSkeletonList })
+const OrdersTab = dynamic(() => import('./OrdersTab'), { loading: TabSkeletonCards })
+const KitchenTab = dynamic(() => import('./KitchenTab'), { loading: TabSkeletonCards })
+const ReportsTab = dynamic(() => import('./ReportsTab'), { loading: TabSkeletonMetrics })
+const SettingsTab = dynamic(() => import('./SettingsTab'), { loading: TabSkeletonList })
+const CustomersPortalTab = dynamic(() => import('./CustomersPortalTab'), { loading: TabSkeletonList })
+const LoyaltyTab = dynamic(() => import('./LoyaltyTab'), { loading: TabSkeletonMetrics })
 import {
   LayoutDashboard,
   QrCode,

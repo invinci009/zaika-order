@@ -24,6 +24,7 @@ import {
   ShoppingBag,
 } from 'lucide-react'
 import { formatPaise } from '@/lib/ordering/rules.mjs'
+import { DashboardTabSkeleton } from '@/components/ui/SkeletonLoaders'
 
 // ==============================================================================
 // Loyalty & Rewards admin tab: rules, rewards catalog, customers & points,
@@ -173,13 +174,7 @@ export default function LoyaltyTab({ onRefresh }: { onRefresh: () => void }) {
   }
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <Loader2 className="w-4 h-4 animate-spin" /> Loading loyalty data…
-        </div>
-      </div>
-    )
+    return <DashboardTabSkeleton variant="metrics" />
   }
 
   const sections: Array<{ key: Section; label: string; icon: React.ElementType }> = [

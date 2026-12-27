@@ -40,6 +40,7 @@ import {
 } from '@/lib/ordering/thermalPrint'
 import { useOrderAnnouncer } from './OrderAnnouncerContext'
 import ThermalPrinterControls from './ThermalPrinterControls'
+import { DashboardTabSkeleton } from '@/components/ui/SkeletonLoaders'
 
 interface OrderRow {
   id: string
@@ -59,10 +60,17 @@ interface OrderRow {
   paidPaise: number
   refundedPaise: number
   notes?: string
+  discountPaise?: number
+  coupon?: {
+    code: string
+    title?: string
+    discountPaise: number
+  } | null
   loyalty?: {
     rewardName?: string | null
     discountPaise?: number
-  }
+    pointsUsed?: number
+  } | null
   createdAt: string
   items?: Array<{ itemName: string; quantity: number; lineTotalPaise?: number; options?: Array<{ optionName: string }> }>
 }
@@ -126,6 +134,9 @@ interface OrderDetail {
     subtotalPaise: number
     taxPaise: number
     chargePaise: number
+    discountPaise?: number
+    coupon?: { code: string; title?: string; discountPaise: number } | null
+    loyalty?: { redemptionId?: string | null; rewardId?: string | null; rewardName?: string | null; discountPaise: number; pointsUsed?: number } | null
     totalPaise: number
     paidPaise: number
     refundedPaise: number
@@ -666,10 +677,9 @@ export default function OrdersTab({
           <button
             type="button"
             onClick={() => setPrinterPanelOpen((v) => !v)}
-            className={`px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5 ${
-              printerPrefs.autoPrintTrigger === 'on_arrive' || (usbDevice && printerPrefs.preferWebUsb)
-                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25'
-                : printerPrefs.autoPrintTrigger === 'on_accept'
+            className={`px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5 ${printerPrefs.autoPrintTrigger === 'on_arrive' || (usbDevice && printerPrefs.preferWebUsb)
+              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25'
+              : printerPrefs.autoPrintTrigger === 'on_accept'
                 ? 'bg-amber-500/15 border-amber-500/35 text-amber-300 hover:bg-amber-500/25'
                 : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:text-white'
               }`}
@@ -680,10 +690,10 @@ export default function OrdersTab({
               {printerPrefs.autoPrintTrigger === 'on_arrive'
                 ? `Auto-Print ON · ${printerPrefs.paperWidth}`
                 : usbDevice && printerPrefs.preferWebUsb
-                ? `USB · ${printerPrefs.paperWidth}`
-                : printerPrefs.autoPrintTrigger === 'on_accept'
-                ? `Auto on Accept · ${printerPrefs.paperWidth}`
-                : `Printer · ${printerPrefs.paperWidth}`}
+                  ? `USB · ${printerPrefs.paperWidth}`
+                  : printerPrefs.autoPrintTrigger === 'on_accept'
+                    ? `Auto on Accept · ${printerPrefs.paperWidth}`
+                    : `Printer · ${printerPrefs.paperWidth}`}
             </span>
           </button>
           <button
@@ -813,10 +823,7 @@ export default function OrdersTab({
 
       {/* Orders List / Cards */}
       {loading ? (
-        <div className="py-14 text-center text-slate-400">
-          <Loader2 className="w-7 h-7 mx-auto animate-spin text-amber-500" />
-          <p className="text-xs text-slate-500 mt-2">Loading live orders…</p>
-        </div>
+        <DashboardTabSkeleton variant="cards" />
       ) : filtered.length === 0 ? (
         <Card className="border-slate-800 bg-slate-900/40">
           <CardContent className="py-14 text-center text-slate-400 text-sm">
@@ -895,12 +902,24 @@ export default function OrdersTab({
                 </div>
 
                 {/* Price and Payment row */}
-                <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-800/60">
-                  <span className="font-black text-amber-300 text-base">
-                    {formatPaise(o.totalPaise)}
-                  </span>
+                <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-800/60 gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-black text-amber-300 text-base">
+                      {formatPaise(o.totalPaise)}
+                    </span>
+                    {o.coupon && o.coupon.discountPaise > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold">
+                        🏷️ {o.coupon.code} −{formatPaise(o.coupon.discountPaise)}
+                      </span>
+                    )}
+                    {o.loyalty && (o.loyalty.discountPaise ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-bold">
+                        👑 VIP −{formatPaise(o.loyalty.discountPaise!)}
+                      </span>
+                    )}
+                  </div>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${o.paymentStatus === 'PAID'
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${o.paymentStatus === 'PAID'
                       ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                       : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                       }`}
@@ -1408,6 +1427,18 @@ export default function OrdersTab({
                       <span>Subtotal</span>
                       <span>{formatPaise(detail.order.subtotalPaise)}</span>
                     </div>
+                    {detail.order.coupon && detail.order.coupon.discountPaise > 0 && (
+                      <div className="flex justify-between text-emerald-400 font-semibold">
+                        <span>Coupon ({detail.order.coupon.code})</span>
+                        <span>−{formatPaise(detail.order.coupon.discountPaise)}</span>
+                      </div>
+                    )}
+                    {detail.order.loyalty && (detail.order.loyalty.discountPaise ?? 0) > 0 && (
+                      <div className="flex justify-between text-amber-300 font-semibold">
+                        <span>{detail.order.loyalty.rewardName || 'VIP Loyalty Credit'}</span>
+                        <span>−{formatPaise(detail.order.loyalty.discountPaise!)}</span>
+                      </div>
+                    )}
                     {detail.order.taxPaise > 0 && (
                       <div className="flex justify-between text-slate-400">
                         <span>GST / Taxes</span>

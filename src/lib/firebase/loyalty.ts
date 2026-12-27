@@ -4,6 +4,7 @@ import type { Firestore } from 'firebase-admin/firestore'
 import { getAdminFirestore } from './admin'
 import { getCached, invalidateCache } from '../cache'
 import { bumpSyncState, ensureScopeFresh } from './syncCoordinator'
+import { isGenericGuestName, isValidGuestName } from '../ordering/rules.mjs'
 
 // ==============================================================================
 // Loyalty & Rewards persistence (Firestore, Admin SDK, server-only).
@@ -296,10 +297,12 @@ export async function createCustomerAccount(data: {
   if (existing) throw new Error('ACCOUNT_EXISTS')
   const now = serverNow()
   const creds = data.password ? hashPassword(data.password) : null
+  const cleanName = data.name.trim().slice(0, 80)
+  if (!isValidGuestName(cleanName)) throw new Error('NAME_REQUIRED')
   const account: CustomerAccount = {
     phone: data.phone,
     restaurantId: RESTAURANT_ID,
-    name: data.name.trim().slice(0, 80) || 'Diner',
+    name: cleanName,
     ...(creds ? { passwordHash: creds.hash, passwordSalt: creds.salt } : {}),
     verified: false,
     status: 'active',
@@ -329,7 +332,11 @@ export async function getOrCreateCustomerAccount(data: {
       updatedAt: now,
       verified: true,
     }
-    if (data.name && data.name.trim() && (!existing.name || existing.name === 'Diner' || existing.name === data.phone)) {
+    if (
+      data.name &&
+      isValidGuestName(data.name) &&
+      (isGenericGuestName(existing.name) || existing.name === data.phone)
+    ) {
       updates.name = data.name.trim().slice(0, 80)
     }
     await snap.ref.update(updates)
@@ -338,10 +345,15 @@ export async function getOrCreateCustomerAccount(data: {
     return { ...existing, ...updates, phone: data.phone }
   }
 
+  const cleanName = data.name ? data.name.trim().slice(0, 80) : ''
+  if (!isValidGuestName(cleanName)) {
+    throw new Error('NAME_REQUIRED')
+  }
+
   const account: CustomerAccount = {
     phone: data.phone,
     restaurantId: RESTAURANT_ID,
-    name: data.name && data.name.trim() ? data.name.trim().slice(0, 80) : 'Diner',
+    name: cleanName,
     verified: true,
     status: 'active',
     lastLoginAt: now,
@@ -611,6 +623,7 @@ export async function awardOrderPoints(order: {
   totalPaise: number
   subtotalPaise?: number
   customerPhone: string
+  customerName?: string
   loyaltyAwarded?: boolean
 }): Promise<{ awarded: number; customerId: string | null }> {
   const db = getDb()
@@ -634,7 +647,9 @@ export async function awardOrderPoints(order: {
       customer = {
         phone,
         restaurantId: RESTAURANT_ID,
-        name: 'VIP Diner',
+        name: isValidGuestName(order.customerName)
+          ? order.customerName!.trim().slice(0, 80)
+          : 'VIP Guest',
         verified: true,
         status: 'active',
         lastLoginAt: nowStr,
@@ -704,6 +719,7 @@ export async function awardOrderPoints(order: {
 
   invalidateCustomerLoyaltyCache(phone)
   invalidateCache(`order:${order.id}`)
+  invalidateCache(`ord:doc:${order.id}`)
   invalidateCache(`orders:phone:${phone}`)
   invalidateCache('loyalty:analytics')
   return { awarded: result, customerId: phone }
@@ -1010,6 +1026,113 @@ export async function applyRedemptionForOrder(input: ApplyRedemptionInput): Prom
       discountPaise: discount,
     }
   })
+  invalidateCustomerLoyaltyCache(input.customerPhone)
+  invalidateCache('loyalty:analytics')
+  return result
+}
+
+/**
+ * Atomically redeems the built-in 50 Royal Points -> ₹50 OFF ticket at checkout.
+ * Writes both `redemptions` and `loyaltyTransactions` (`REDEEM`, -50) docs inside a
+ * single Firestore transaction so points balance, FIFO buckets, and ledger stay exact.
+ */
+export async function applyInstantPointsTicketForOrder(input: {
+  customerPhone: string
+  subtotalPaise: number
+}): Promise<ApplyRedemptionResult> {
+  const db = getDb()
+  const cfg = await getLoyaltyConfig()
+  if (!cfg.enabled) throw new Error('LOYALTY_DISABLED')
+  if (cfg.maxRedemptionsPerOrder < 1) throw new Error('REDEEM_DISABLED')
+  if (input.subtotalPaise <= 0) throw new Error('MIN_ORDER')
+
+  const pointsCost = 50
+  const maxDiscountPaise = 5000
+  const now = new Date()
+
+  const customer = await getCustomerAccount(input.customerPhone)
+  const customerVerified = customer?.verified === true && customer?.status !== 'suspended'
+
+  const result = await db.runTransaction(async (tx) => {
+    const accRef = db.doc(`loyaltyAccounts/${input.customerPhone}`)
+    const accSnap = await tx.get(accRef)
+    if (!accSnap.exists) throw new Error('NOT_ENOUGH_POINTS')
+
+    const account = accSnap.data() as LoyaltyAccount
+    if (!customerVerified) throw new Error('NOT_VERIFIED')
+
+    const sweep = sweepExpiredBuckets(tx, account, now)
+    const accountData = sweep.accountData
+    if (accountData.availablePoints < pointsCost) throw new Error('NOT_ENOUGH_POINTS')
+
+    const discount = Math.min(maxDiscountPaise, input.subtotalPaise)
+    accountData.buckets = consumeFifo(accountData.buckets, pointsCost)
+    accountData.availablePoints -= pointsCost
+    accountData.redeemedTotal += pointsCost
+    accountData.updatedAt = now.toISOString()
+
+    const reward: Reward = {
+      id: 'royal-50-off',
+      restaurantId: RESTAURANT_ID,
+      name: '50 Royal Points (₹50 OFF)',
+      description: 'Instant ₹50 off bill credit for 50 Royal Points',
+      type: 'FIXED_DISCOUNT',
+      pointsCost,
+      discountPaise: maxDiscountPaise,
+      discountPctBps: 0,
+      discountMaxPaise: 0,
+      minOrderPaise: 0,
+      applicableItemIds: [],
+      active: true,
+      stock: null,
+      startAt: null,
+      endAt: null,
+      maxPerCustomer: null,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    }
+
+    const redemptionRef = db.collection('redemptions').doc()
+    tx.set(redemptionRef, {
+      id: redemptionRef.id,
+      restaurantId: RESTAURANT_ID,
+      customerId: input.customerPhone,
+      customerPhone: input.customerPhone,
+      rewardId: reward.id,
+      rewardName: reward.name,
+      pointsUsed: pointsCost,
+      discountPaise: discount,
+      orderId: null,
+      orderNumber: null,
+      status: 'APPLIED',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    })
+    tx.set(accRef, accountData)
+
+    const eventRef = db.collection('loyaltyTransactions').doc()
+    tx.set(eventRef, {
+      id: eventRef.id,
+      customerId: input.customerPhone,
+      type: 'REDEEM',
+      points: pointsCost,
+      delta: -pointsCost,
+      orderId: null,
+      rewardId: reward.id,
+      redemptionId: redemptionRef.id,
+      reason: `Redeemed "${reward.name}" at checkout`,
+      adminActor: null,
+      createdAt: now.toISOString(),
+    } satisfies Omit<LoyaltyTransaction, 'id'> & { id: string })
+
+    return {
+      redemptionId: redemptionRef.id,
+      reward,
+      pointsUsed: pointsCost,
+      discountPaise: discount,
+    }
+  })
+
   invalidateCustomerLoyaltyCache(input.customerPhone)
   invalidateCache('loyalty:analytics')
   return result
@@ -1573,7 +1696,7 @@ export async function getLoyaltyAnalytics(): Promise<LoyaltyAnalytics> {
     const db = getDb()
     const [accSnap, redSnap, earnSnap] = await Promise.all([
       db.collection('loyaltyAccounts').select('earnedTotal', 'redeemedTotal', 'expiredTotal').limit(500).get(),
-      db.collection('redemptions').select('status', 'rewardId', 'rewardName', 'pointsSpent').limit(500).get(),
+      db.collection('redemptions').select('status', 'rewardId', 'rewardName', 'pointsUsed').limit(500).get(),
       db.collection('loyaltyTransactions').where('type', '==', 'EARN').select('points').limit(500).get(),
     ])
 

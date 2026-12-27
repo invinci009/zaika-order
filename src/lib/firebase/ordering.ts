@@ -40,7 +40,7 @@ const ORDER_MENU_CACHE_PREFIXES = [
 function invalidateCatalogCache(prefix: string): void {
   invalidateCache(prefix)
   invalidateCache('public:order_menu:')
-  bumpSyncState('menu').catch(() => {})
+  bumpSyncState('menu').catch(() => { })
 }
 
 // ---------------------------------------------------------------------------
@@ -74,7 +74,7 @@ export interface TableQrToken {
 }
 
 export async function getTables(includeInactive = true): Promise<DiningTable[]> {
-  await ensureMenuCachesFresh().catch(() => {})
+  await ensureMenuCachesFresh().catch(() => { })
   const tables = await getCached('tables:all', 60 * 60 * 1000, async () => {
     const q = getDb().collection('diningTables').orderBy('label', 'asc')
     const snapshot = await q.get()
@@ -107,7 +107,7 @@ export async function getTables(includeInactive = true): Promise<DiningTable[]> 
       staleTableIds.map((id) =>
         getDb().doc(`diningTables/${id}`).update({ state: 'available', updatedAt: serverNow() })
       )
-    ).catch(() => {})
+    ).catch(() => { })
     invalidateCatalogCache('tables:all')
   }
 
@@ -328,7 +328,7 @@ export interface OrderingConfig {
 }
 
 export async function getOrderingConfig(): Promise<OrderingConfig> {
-  await ensureMenuCachesFresh().catch(() => {})
+  await ensureMenuCachesFresh().catch(() => { })
   return getCached('order:config', 60 * 60 * 1000, async () => {
     const snap = await getDb().doc('restaurant/ordering').get()
     if (!snap.exists) {
@@ -412,7 +412,7 @@ export interface OrderMenuItem {
 }
 
 export async function getOrderMenuCategories(): Promise<OrderMenuCategory[]> {
-  await ensureMenuCachesFresh().catch(() => {})
+  await ensureMenuCachesFresh().catch(() => { })
   return getCached('order:categories', 60 * 60 * 1000, async () => {
     const snap = await getDb().collection('orderMenuCategories').orderBy('position', 'asc').get()
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as OrderMenuCategory)
@@ -451,7 +451,7 @@ export async function upsertOrderMenuCategory(data: {
 }
 
 export async function getOrderMenuItems(): Promise<OrderMenuItem[]> {
-  await ensureMenuCachesFresh().catch(() => {})
+  await ensureMenuCachesFresh().catch(() => { })
   return getCached('order:menu_items', 60 * 60 * 1000, async () => {
     const snap = await getDb().collection('orderMenuItems').orderBy('position', 'asc').get()
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as OrderMenuItem)
@@ -607,6 +607,14 @@ export interface Order {
   accessTokenHash: string
   /** Denormalized item IDs for reference-protection queries. */
   itemIds: string[]
+  /** Total combined savings (coupon + loyalty) in paise. */
+  discountPaise?: number
+  /** Promo coupon snapshot applied to this order. */
+  coupon?: {
+    code: string
+    title: string
+    discountPaise: number
+  } | null
   /** Loyalty: order may carry a checkout reward redemption. */
   loyalty?: {
     redemptionId: string | null
@@ -714,7 +722,7 @@ export function patchActiveOrdersCacheOnCreate(order: Order): void {
   invalidateCache('ord:')
   invalidateCache('order:reports:')
 
-  bumpSyncState('orders').catch(() => {})
+  bumpSyncState('orders').catch(() => { })
 }
 
 /**
@@ -741,7 +749,7 @@ export function patchActiveOrdersCacheOnTransition(orderId: string, to: Fulfilme
   invalidateCache('ord:')
   invalidateCache('order:reports:')
 
-  bumpSyncState('orders').catch(() => {})
+  bumpSyncState('orders').catch(() => { })
 }
 
 /**
@@ -766,7 +774,7 @@ export function patchActiveOrdersCacheOnPayment(orderId: string, paymentStatus: 
   invalidateCache('ord:')
   invalidateCache('order:reports:')
 
-  bumpSyncState('orders').catch(() => {})
+  bumpSyncState('orders').catch(() => { })
 }
 
 export function invalidateActiveOrdersCache(): void {
@@ -789,7 +797,7 @@ export function getActiveOrdersEtag(): string {
 }
 
 export async function getOrders(limit = 100): Promise<Order[]> {
-  await ensureScopeFresh('orders', ['orders:', 'ord:', 'order:reports:']).catch(() => {})
+  await ensureScopeFresh('orders', ['orders:', 'ord:', 'order:reports:']).catch(() => { })
   return getCached(`orders:list:${limit}`, 60 * 1000, async () => {
     const snap = await getDb().collection('orders').orderBy('createdAt', 'desc').limit(limit).get()
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Order)
@@ -869,7 +877,7 @@ export async function getActiveOrders(limit = 50, forceFresh = false): Promise<O
 
 /** Query orders by specific fulfilment status (e.g. SERVED, CANCELLED) with caching. */
 export async function getOrdersByFulfilment(status: FulfilmentStatus, limit = 50): Promise<Order[]> {
-  await ensureScopeFresh('orders', ['orders:', 'ord:', 'order:reports:']).catch(() => {})
+  await ensureScopeFresh('orders', ['orders:', 'ord:', 'order:reports:']).catch(() => { })
   return getCached(`orders:fulfilment:${status}:${limit}`, 60 * 1000, async () => {
     const snap = await getDb()
       .collection('orders')
@@ -1001,7 +1009,7 @@ export async function createOrder(data: Omit<Order, 'id'>): Promise<Order> {
     await getDb()
       .doc(`diningTables/${data.tableId}`)
       .update({ state: 'occupied', updatedAt: serverNow() })
-      .catch(() => {})
+      .catch(() => { })
     invalidateCache('tables:all')
   }
   const createdOrder = { id: ref.id, ...data } as Order
@@ -1078,7 +1086,7 @@ export async function transitionOrderStatus(
         await db
           .doc(`diningTables/${updated.tableId}`)
           .update({ state: to === 'SERVED' ? 'cleaning' : 'available', updatedAt: serverNow() })
-          .catch(() => {})
+          .catch(() => { })
         invalidateCache('tables:all')
       }
     } catch {
@@ -1100,9 +1108,9 @@ export async function transitionOrderStatus(
         loyaltyAwarded: updated.loyaltyAwarded,
         loyalty: updated.loyalty
           ? {
-              redemptionId: updated.loyalty.redemptionId,
-              pointsUsed: updated.loyalty.pointsUsed,
-            }
+            redemptionId: updated.loyalty.redemptionId,
+            pointsUsed: updated.loyalty.pointsUsed,
+          }
           : null,
       })
     } else if (to === 'CANCELLED') {
@@ -1122,6 +1130,7 @@ export async function transitionOrderStatus(
   // Update in-memory active orders cache immediately and bump sync state (0 Firestore reads)
   patchActiveOrdersCacheOnTransition(orderId, to)
   invalidateCache(`order:${orderId}`)
+  invalidateCache(`ord:doc:${orderId}`)
   if (updated.customerPhone) {
     invalidateCache(`orders:phone:${updated.customerPhone}`)
   }
@@ -1192,7 +1201,7 @@ export async function updateOrder(
   // Table state management if table changed
   if (updates.tableId !== undefined && updates.tableId !== prev.tableId) {
     if (updates.tableId) {
-      await db.doc(`diningTables/${updates.tableId}`).update({ state: 'occupied', updatedAt: serverNow() }).catch(() => {})
+      await db.doc(`diningTables/${updates.tableId}`).update({ state: 'occupied', updatedAt: serverNow() }).catch(() => { })
     }
   }
 
@@ -1415,7 +1424,7 @@ export function patchActiveServiceRequestsOnCreate(req: ServiceRequest): void {
   activeServiceRequestsCache.syncedAt = now
   activeServiceRequestsCache.etag = computeServiceRequestsEtag(activeServiceRequestsCache.requests)
   invalidateCache('serviceRequests')
-  bumpSyncState('serviceRequests').catch(() => {})
+  bumpSyncState('serviceRequests').catch(() => { })
 }
 
 export function patchActiveServiceRequestsOnUpdate(id: string, status: ServiceRequest['status']): void {
@@ -1436,7 +1445,7 @@ export function patchActiveServiceRequestsOnUpdate(id: string, status: ServiceRe
   activeServiceRequestsCache.syncedAt = now
   activeServiceRequestsCache.etag = computeServiceRequestsEtag(activeServiceRequestsCache.requests)
   invalidateCache('serviceRequests')
-  bumpSyncState('serviceRequests').catch(() => {})
+  bumpSyncState('serviceRequests').catch(() => { })
 }
 
 export function invalidateActiveServiceRequestsCache(): void {

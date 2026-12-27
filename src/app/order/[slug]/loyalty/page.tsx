@@ -19,7 +19,8 @@ import {
   LogOut,
   AlertCircle,
 } from 'lucide-react'
-import { formatPaise } from '@/lib/ordering/rules.mjs'
+import { formatPaise, isValidGuestName } from '@/lib/ordering/rules.mjs'
+import { LoyaltyPageSkeleton } from '@/components/ui/SkeletonLoaders'
 
 // --- Fine-line Architectural Mandala Background ---
 const ArchitecturalMandalaSvg = ({
@@ -101,7 +102,19 @@ export default function LoyaltyHubPage() {
       createdAt: string
       tableLabel?: string | null
       loyaltyPointsEarned?: number
+      loyaltyDiscountPaise?: number
       items: Array<{ itemName: string; quantity: number; pricePaise?: number }>
+    }>
+  >([])
+  const [transactions, setTransactions] = useState<
+    Array<{
+      id: string
+      type: string
+      points: number
+      delta: number
+      orderNumber?: string | null
+      reason?: string
+      createdAt: string
     }>
   >([])
   const [rewards, setRewards] = useState<
@@ -132,11 +145,29 @@ export default function LoyaltyHubPage() {
 
   const checkSession = useCallback(async () => {
     try {
+      const sumRes = await fetch('/api/public/loyalty/summary', { cache: 'no-store' })
+      if (sumRes.ok) {
+        const data = await sumRes.json().catch(() => null)
+        if (data?.customer) {
+          setCustomer({
+            customerId: data.customer.customerId,
+            name: data.customer.name,
+            phone: data.customer.phone || data.customer.customerId,
+            tier: data.customer.tier || 'Royal Club Tier I',
+          })
+          setSnapshot(data.snapshot || { availablePoints: 0, earnedTotal: 0, redeemedTotal: 0 })
+          if (Array.isArray(data.orders)) setOrders(data.orders)
+          if (Array.isArray(data.transactions)) setTransactions(data.transactions)
+          setLoading(false)
+          return
+        }
+      }
       const res = await fetch('/api/public/loyalty/auth', { cache: 'no-store' })
       if (!res.ok) {
         setCustomer(null)
         setSnapshot(null)
         setOrders([])
+        setTransactions([])
         setLoading(false)
         return
       }
@@ -150,6 +181,11 @@ export default function LoyaltyHubPage() {
         })
         setSnapshot(data.snapshot || { availablePoints: 0, earnedTotal: 0, redeemedTotal: 0 })
         if (Array.isArray(data.orders)) setOrders(data.orders)
+      } else {
+        setCustomer(null)
+        setSnapshot(null)
+        setOrders([])
+        setTransactions([])
       }
     } catch {}
     setLoading(false)
@@ -171,6 +207,10 @@ export default function LoyaltyHubPage() {
   const handlePhoneSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setAuthError(null)
+    if (!isValidGuestName(name)) {
+      setAuthError('Please enter your full name (at least 2 letters).')
+      return
+    }
     const cleaned = phone.replace(/\D/g, '').replace(/^91/, '').slice(-10)
     if (!/^[6-9]\d{9}$/.test(cleaned)) {
       setAuthError('Please enter a valid 10-digit Indian mobile number.')
@@ -181,7 +221,7 @@ export default function LoyaltyHubPage() {
       const res = await fetch('/api/public/loyalty/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'phone-login', phone: cleaned, name: name.trim() || undefined }),
+        body: JSON.stringify({ action: 'phone-login', phone: cleaned, name: name.trim() }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || 'Authentication failed')
@@ -193,6 +233,7 @@ export default function LoyaltyHubPage() {
       })
       setSnapshot(data.snapshot)
       if (Array.isArray(data.orders)) setOrders(data.orders)
+      checkSession()
       try {
         localStorage.setItem('rp_customer_phone', data.customer.customerId)
         if (data.customer.name) localStorage.setItem('rp_customer_name', data.customer.name)
@@ -245,16 +286,7 @@ export default function LoyaltyHubPage() {
   }
 
   if (loading) {
-    return (
-      <div className="min-h-screen bg-[#07030b] flex flex-col items-center justify-center p-4">
-        <div className="w-16 h-16 rounded-full overflow-hidden border border-[#f59e0b]/40 shadow-2xl p-1 bg-[#140b20] mb-4">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/logo.png" alt="PM Zaika Restaurant" className="w-full h-full object-contain rounded-full" />
-        </div>
-        <Loader2 className="w-7 h-7 text-[#f59e0b] animate-spin" />
-        <p className="text-xs text-[#8e829c] font-medium mt-3">Loading PM Zaika Royal Club...</p>
-      </div>
-    )
+    return <LoyaltyPageSkeleton />
   }
 
   return (
@@ -412,43 +444,84 @@ export default function LoyaltyHubPage() {
                     Reorder Dishes →
                   </Link>
                 </div>
-                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                  {orders.map((o) => (
-                    <div
-                      key={o.id}
-                      className="p-3.5 rounded-2xl bg-[#140b20] border border-[#2b1942] text-xs space-y-2 shadow-sm"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono font-black text-white">#{o.orderNumber}</span>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 uppercase">
-                          {o.fulfilment === 'completed' || o.fulfilment === 'served' ? 'Served' : o.fulfilment}
-                        </span>
+                <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                  {orders.map((o) => {
+                    const isServed = o.fulfilment === 'completed' || o.fulfilment === 'served' || o.fulfilment === 'SERVED'
+                    const isCancelled = o.fulfilment === 'cancelled' || o.fulfilment === 'CANCELLED'
+                    const isActive = !isServed && !isCancelled
+                    const statusLabel =
+                      o.fulfilment === 'RECEIVED' ? 'Received' :
+                      o.fulfilment === 'ACCEPTED' ? 'Confirmed' :
+                      o.fulfilment === 'PREPARING' ? 'In Kitchen' :
+                      o.fulfilment === 'READY' ? 'Ready' :
+                      isServed ? 'Served' :
+                      isCancelled ? 'Cancelled' : o.fulfilment
+                    return (
+                      <div
+                        key={o.id}
+                        className={`p-3.5 rounded-2xl bg-[#140b20] border text-xs space-y-2 shadow-sm ${isActive ? 'border-[#f59e0b]/45' : 'border-[#2b1942]'}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono font-black text-white truncate">#{o.orderNumber}</span>
+                            {o.tableLabel && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#1d1130] border border-[#2b1942] text-[10px] font-bold text-[#cfc5db] shrink-0">
+                                {o.tableLabel}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase inline-flex items-center gap-1 shrink-0 ${
+                              isActive
+                                ? 'bg-[#f59e0b]/20 text-[#f59e0b] border border-[#f59e0b]/40'
+                                : isCancelled
+                                ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                                : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                            }`}
+                          >
+                            {isActive && <span className="w-1.5 h-1.5 rounded-full bg-[#f59e0b] animate-pulse" />}
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#8e829c] space-y-0.5">
+                          {o.items?.map((item: any, idx: number) => (
+                            <p key={idx} className="truncate">
+                              <strong className="text-white">{item.quantity}x</strong> {item.itemName}
+                            </p>
+                          ))}
+                        </div>
+                        <div className="pt-2 border-t border-[#2b1942] flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="font-black text-white">{formatPaise(o.totalPaise)}</span>
+                            <span className="text-[10px] font-black text-[#f59e0b] bg-[#f59e0b]/15 border border-[#f59e0b]/30 px-2 py-0.5 rounded-full">
+                              +{o.loyaltyPointsEarned || 20} pts
+                            </span>
+                          </div>
+                          <Link
+                            href={`/order/${slug}/confirmation/${o.id}`}
+                            className={`px-3 py-1 rounded-xl text-[11px] font-black inline-flex items-center gap-1 transition-colors shrink-0 ${
+                              isActive
+                                ? 'bg-[#f59e0b] hover:bg-[#d97706] text-[#07030b]'
+                                : 'bg-[#1d1130] hover:bg-[#2a1945] text-[#f59e0b] border border-[#f59e0b]/30'
+                            }`}
+                          >
+                            <span>{isActive ? 'Track Live' : 'View Status'}</span>
+                            <ChevronRight className="w-3 h-3" />
+                          </Link>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[#8e829c] space-y-0.5">
-                        {o.items?.map((item: any, idx: number) => (
-                          <p key={idx} className="truncate">
-                            <strong className="text-white">{item.quantity}x</strong> {item.itemName}
-                          </p>
-                        ))}
-                      </div>
-                      <div className="pt-2 border-t border-[#2b1942] flex items-center justify-between">
-                        <span className="font-black text-white">{formatPaise(o.totalPaise)}</span>
-                        <span className="text-[10px] font-black text-[#f59e0b] bg-[#f59e0b]/15 border border-[#f59e0b]/30 px-2 py-0.5 rounded-full">
-                          +{o.loyaltyPointsEarned || 20} pts
-                        </span>
-                      </div>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               </div>
             )}
 
-            {/* VIP Perks Catalog */}
+            {/* Points Transactions Ledger */}
             <div className="space-y-2.5 pt-1">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-black text-white uppercase tracking-wider flex items-center gap-1.5">
-                  <Gift className="w-3.5 h-3.5 text-[#f59e0b]" />
-                  <span>Royal Club Rewards Catalog</span>
+                  <Sparkles className="w-3.5 h-3.5 text-[#f59e0b]" />
+                  <span>Points Ledger</span>
                 </h3>
                 <div className="flex gap-1 text-[10px] font-bold">
                   {(['all', 'earned', 'redeemed'] as const).map((t) => (
@@ -456,7 +529,7 @@ export default function LoyaltyHubPage() {
                       key={t}
                       type="button"
                       onClick={() => setHistoryTab(t)}
-                      className={`px-2.5 py-1 rounded-lg transition-colors ${
+                      className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                         historyTab === t
                           ? 'bg-[#f59e0b] text-[#140b20]'
                           : 'bg-[#180e28] text-[#8e829c] hover:text-white'
@@ -466,6 +539,57 @@ export default function LoyaltyHubPage() {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {(() => {
+                const visibleTx = transactions.filter((tx) => {
+                  if (historyTab === 'earned') return tx.delta > 0
+                  if (historyTab === 'redeemed') return tx.delta < 0
+                  return true
+                })
+                return visibleTx.length > 0 ? (
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                    {visibleTx.map((tx) => (
+                      <div
+                        key={tx.id}
+                        className="p-3 rounded-2xl bg-[#140b20] border border-[#2b1942] flex items-center justify-between gap-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-white capitalize">
+                            {tx.type.toLowerCase()}
+                            {tx.orderNumber ? ` • #${tx.orderNumber}` : ''}
+                          </p>
+                          <p className="text-[11px] text-[#8e829c] truncate">
+                            {tx.reason || 'Loyalty points activity'}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-black shrink-0 ${
+                            tx.delta > 0
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                              : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                          }`}
+                        >
+                          {tx.delta > 0 ? `+${tx.delta}` : tx.delta} pts
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#8e829c] p-3 rounded-2xl bg-[#140b20] border border-[#2b1942]">
+                    No {historyTab === 'all' ? '' : `${historyTab} `}points transactions yet.
+                  </p>
+                )
+              })()}
+            </div>
+
+            {/* VIP Perks Catalog */}
+            <div className="space-y-2.5 pt-1">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-black text-white uppercase tracking-wider flex items-center gap-1.5">
+                  <Gift className="w-3.5 h-3.5 text-[#f59e0b]" />
+                  <span>Royal Club Rewards Catalog</span>
+                </h3>
               </div>
 
               <div className="space-y-2">
@@ -556,13 +680,14 @@ export default function LoyaltyHubPage() {
               </div>
 
               <div>
-                <label className="text-xs font-bold text-[#8e829c] block mb-1">Your Name (Optional)</label>
+                <label className="text-xs font-bold text-[#8e829c] block mb-1">Your Name *</label>
                 <div className="relative">
                   <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#8e829c]">
                     <User className="w-3.5 h-3.5" />
                   </span>
                   <input
                     type="text"
+                    required
                     placeholder="e.g. Amanullah"
                     value={name}
                     onChange={(e) => setName(e.target.value)}

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { formatPaise } from '@/lib/ordering/rules.mjs'
 import { normalizeImageUrl } from '@/lib/ordering/validation'
+import { DashboardTabSkeleton } from '@/components/ui/SkeletonLoaders'
 
 interface Category {
   id: string
@@ -329,11 +330,7 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
   })
 
   if (loading) {
-    return (
-      <div className="py-16 text-center text-slate-400">
-        <Loader2 className="w-7 h-7 mx-auto animate-spin text-amber-500" />
-      </div>
-    )
+    return <DashboardTabSkeleton variant="list" />
   }
 
   return (

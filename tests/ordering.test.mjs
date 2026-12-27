@@ -428,6 +428,166 @@ describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML
     assert.ok(html.includes('height: auto !important'))
     assert.ok(html.includes('break-inside: avoid'))
   })
+
+  it('requires real non-generic customer names and rejects placeholder labels like Diner', async () => {
+    const { isGenericGuestName, isValidGuestName } = await import('../src/lib/ordering/rules.mjs')
+    const { orderCreateSchema } = await import('../src/lib/ordering/validation.ts')
+
+    for (const bad of ['', ' ', 'A', '123456', '9876543210', 'Diner', 'diner', 'VIP Diner', 'Royal Guest', 'Guest']) {
+      assert.equal(isGenericGuestName(bad), true, `Expected generic/invalid: ${JSON.stringify(bad)}`)
+      assert.equal(isValidGuestName(bad), false, `Expected invalid guest name: ${JSON.stringify(bad)}`)
+    }
+
+    for (const good of ['Aman Kumar', 'Md Amanullah', 'Riya', 'अमन']) {
+      assert.equal(isGenericGuestName(good), false, `Expected real name: ${good}`)
+      assert.equal(isValidGuestName(good), true, `Expected valid guest name: ${good}`)
+    }
+
+    const basePayload = {
+      slug: 'pm-zaika',
+      orderType: 'DINE_IN',
+      customerPhone: '9876543210',
+      idempotencyKey: '550e8400-e29b-41d4-a716-446655440000',
+      items: [{ itemId: 'veg-sweet-corn', quantity: 1, selections: [] }],
+    }
+
+    assert.equal(orderCreateSchema.safeParse({ ...basePayload, customerName: 'Diner' }).success, false)
+    assert.equal(orderCreateSchema.safeParse({ ...basePayload, customerName: '' }).success, false)
+    assert.equal(orderCreateSchema.safeParse({ ...basePayload, customerName: 'Aman Kumar' }).success, true)
+
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const menuClientSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/app/order/[slug]/menu/MenuClient.tsx'),
+      'utf8'
+    )
+    assert.ok(
+      !menuClientSrc.includes('Skip & Place Order without Points'),
+      'Menu order modal must require login and must not expose skip-without-points bypass'
+    )
+  })
+
+  it('supports cross-session multi-order live tracking when customer logs in with same mobile number', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const read = (rel) => fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8')
+
+    const orderGetSrc = read('src/app/api/public/orders/[id]/route.ts')
+    const orderEventsSrc = read('src/app/api/public/orders/[id]/events/route.ts')
+    for (const [label, src] of [
+      ['orders GET', orderGetSrc],
+      ['orders SSE events', orderEventsSrc],
+    ]) {
+      assert.ok(src.includes('getCustomerSession'), `${label} must check verified customer session cookie`)
+      assert.ok(src.includes('hasMatchingSession'), `${label} must allow session phone match in addition to accessToken`)
+      assert.ok(src.includes('session?.verified'), `${label} must require verified session`)
+      assert.ok(src.includes('session.customerId'), `${label} must bind session to matching phone number`)
+    }
+
+    const confirmSrc = read('src/app/order/[slug]/confirmation/[orderId]/page.tsx')
+    assert.ok(confirmSrc.includes('canTrack'), 'confirmation page must track via either accessToken or verified session')
+    assert.ok(confirmSrc.includes('sessionChecked'), 'confirmation page must wait for session check before blocking access')
+
+    const loyaltyPageSrc = read('src/app/order/[slug]/loyalty/page.tsx')
+    const vipModalSrc = read('src/components/ordering/VipOrdersHubModal.tsx')
+    const menuClientSrc = read('src/app/order/[slug]/menu/MenuClient.tsx')
+
+    assert.ok(loyaltyPageSrc.includes('/confirmation/${o.id}'), 'loyalty dining history must link each order to live tracking')
+    assert.ok(vipModalSrc.includes('/confirmation/${order.id}'), 'VIP orders modal must link each order to live tracking')
+    assert.ok(menuClientSrc.includes('customerOrders'), 'MenuClient must hydrate customerOrders from /api/public/loyalty/auth')
+    assert.ok(menuClientSrc.includes('/confirmation/${o.id}'), 'MenuClient must link logged-in customer orders to live tracking')
+  })
+
+  it('validates coupons, instant 50pt VIP ticket, post-discount tax math, and thermal/admin discount persistence', async () => {
+    const {
+      COUPON_CATALOG,
+      evaluateCoupon,
+      ROYAL_POINTS_INSTANT_TICKET,
+      computeQuoteWithDiscounts,
+    } = await import('../src/lib/ordering/rules.mjs')
+    const { orderCreateSchema } = await import('../src/lib/ordering/validation.ts')
+    const { buildThermalPrintHtml, generateEscPosTicket } = await import('../src/lib/ordering/thermalPrint.ts')
+
+    assert.equal(COUPON_CATALOG.length >= 3, true)
+    assert.equal(ROYAL_POINTS_INSTANT_TICKET.pointsCost, 50)
+    assert.equal(ROYAL_POINTS_INSTANT_TICKET.discountPaise, 5000)
+
+    // 1. ZAIKA25 on ₹500 subtotal = ₹125 OFF (12500p), on ₹550 subtotal = ₹137.50 OFF (13750p), capped at ₹150 (15000p)
+    const c500 = evaluateCoupon('zaika25', { subtotalPaise: 50000, orderType: 'PARCEL' })
+    assert.equal(c500.valid, true)
+    assert.equal(c500.discountPaise, 12500)
+
+    const c550 = evaluateCoupon('ZAIKA25', { subtotalPaise: 55000, orderType: 'PARCEL' })
+    assert.equal(c550.valid, true)
+    assert.equal(c550.discountPaise, 13750)
+
+    // 2. TABLE10 rejected on PARCEL, allowed on DINE_IN >= ₹349
+    const parcelTable10 = evaluateCoupon('TABLE10', { subtotalPaise: 40000, orderType: 'PARCEL' })
+    assert.equal(parcelTable10.valid, false)
+    assert.equal(parcelTable10.code, 'DINE_IN_ONLY')
+
+    const dineInTable10 = evaluateCoupon('TABLE10', { subtotalPaise: 40000, orderType: 'DINE_IN' })
+    assert.equal(dineInTable10.valid, true)
+    assert.equal(dineInTable10.discountPaise, 6000)
+
+    // 3. Combined ₹125 coupon + ₹50 VIP ticket on ₹500 order -> ₹325 taxable + 5% GST (₹16.25) = ₹341.25 (34125p)
+    const quote = computeQuoteWithDiscounts(
+      [{ item: { pricePaise: 50000 }, quantity: 1, selections: [] }],
+      500,
+      0,
+      { couponDiscountPaise: 12500, loyaltyDiscountPaise: 5000 }
+    )
+    assert.equal(quote.subtotalPaise, 50000)
+    assert.equal(quote.couponDiscountPaise, 12500)
+    assert.equal(quote.loyaltyDiscountPaise, 5000)
+    assert.equal(quote.discountPaise, 17500)
+    assert.equal(quote.taxablePaise, 32500)
+    assert.equal(quote.taxPaise, 1625)
+    assert.equal(quote.totalPaise, 34125)
+
+    // 4. Schema accepts couponCode and redeemRoyalPoints
+    const validated = orderCreateSchema.safeParse({
+      slug: 'pm-zaika',
+      orderType: 'PARCEL',
+      customerName: 'Aman Kumar',
+      customerPhone: '9876543210',
+      idempotencyKey: '550e8400-e29b-41d4-a716-446655440000',
+      couponCode: 'ZAIKA25',
+      redeemRoyalPoints: true,
+      items: [{ itemId: 'veg-sweet-corn', quantity: 5, selections: [] }],
+    })
+    assert.equal(validated.success, true)
+
+    // 5. Thermal receipt + ESC/POS render both coupon and VIP loyalty lines
+    const sampleDiscountedOrder = {
+      id: 'ord_disc',
+      orderNumber: 'ORD-000402',
+      orderType: 'PARCEL',
+      tableLabel: 'Parcel',
+      customerName: 'Aman Kumar',
+      customerPhone: '9876543210',
+      items: [{ itemName: 'Veg Sweet Corn', quantity: 5, lineTotalPaise: 55000 }],
+      subtotalPaise: 55000,
+      taxPaise: 1813,
+      chargePaise: 0,
+      totalPaise: 38063,
+      paidPaise: 0,
+      paymentStatus: 'UNPAID',
+      createdAt: new Date().toISOString(),
+      coupon: { code: 'ZAIKA25', title: '25% OFF up to ₹150', discountPaise: 13750 },
+      loyalty: { rewardName: '50 Royal Points (₹50 OFF)', discountPaise: 5000 },
+    }
+    const html = buildThermalPrintHtml(sampleDiscountedOrder, 'receipt', '80mm')
+    assert.ok(html.includes('Coupon (ZAIKA25)'))
+    assert.ok(html.includes('-₹137.50'))
+    assert.ok(html.includes('50 Royal Points'))
+    assert.ok(html.includes('-₹50.00'))
+
+    const escposText = new TextDecoder().decode(generateEscPosTicket(sampleDiscountedOrder, 'receipt', '80mm'))
+    assert.ok(escposText.includes('Coupon (ZAIKA25)'))
+    assert.ok(escposText.includes('-Rs.137.50'))
+    assert.ok(escposText.includes('-Rs.50.00'))
+  })
 })
 
 

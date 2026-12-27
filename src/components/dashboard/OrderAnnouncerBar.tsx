@@ -4,7 +4,6 @@ import React, { useState, useSyncExternalStore } from 'react'
 import {
   Volume2,
   VolumeX,
-  Play,
   Bell,
   BellCheck,
   Sparkles,
@@ -27,68 +26,6 @@ interface OrderAnnouncerBarProps {
 
 const noopSubscribe = () => () => {}
 
-const TEST_PRESETS = [
-  {
-    id: '5',
-    name: 'Table 5 (2 बटर नान, 1 पनीर)',
-    table: '5',
-    items: [
-      { itemName: 'बटर नान', quantity: 2 },
-      { itemName: 'पनीर टिक्का', quantity: 1 },
-    ],
-  },
-  {
-    id: '12',
-    name: 'Table 12 (1 दाल मखनी, 4 रोटी)',
-    table: '12',
-    items: [
-      { itemName: 'दाल मखनी', quantity: 1 },
-      { itemName: 'तंदूरी रोटी', quantity: 4 },
-    ],
-  },
-  {
-    id: '1',
-    name: 'Table 1 (1 चाय, 2 समोसा)',
-    table: '1',
-    items: [
-      { itemName: 'मसाला चाय', quantity: 1 },
-      { itemName: 'समोसा', quantity: 2 },
-    ],
-  },
-  {
-    id: '25',
-    name: 'Table 25 (3 वेज बिरयानी)',
-    table: '25',
-    items: [{ itemName: 'वेज बिरयानी', quantity: 3 }],
-  },
-  {
-    id: 'VIP',
-    name: 'VIP Table (फुल कॉम्बो)',
-    table: 'VIP',
-    items: [
-      { itemName: 'शाही पनीर', quantity: 1 },
-      { itemName: 'दाल मखनी', quantity: 1 },
-      { itemName: 'गार्लिक नान', quantity: 4 },
-    ],
-  },
-  {
-    id: 'Counter',
-    name: 'Counter (1 कोल्ड कॉफ़ी)',
-    table: 'Counter',
-    items: [{ itemName: 'कोल्ड कॉफ़ी', quantity: 1 }],
-  },
-  {
-    id: 'Parcel',
-    name: 'Parcel (पार्सल: 2 बटर नान, 1 पनीर टिक्का)',
-    table: 'Parcel',
-    orderType: 'PARCEL' as const,
-    items: [
-      { itemName: 'बटर नान', quantity: 2 },
-      { itemName: 'पनीर टिक्का', quantity: 1 },
-    ],
-  },
-]
-
 export default function OrderAnnouncerBar({ onNavigateToOrders }: OrderAnnouncerBarProps) {
   const isMounted = useSyncExternalStore(
     noopSubscribe,
@@ -102,7 +39,6 @@ export default function OrderAnnouncerBar({ onNavigateToOrders }: OrderAnnouncer
     engineStatus,
     isAnnouncing,
     activeArrival,
-    testVoice,
     requestNotifications,
     printerPrefs,
     lastAutoPrintNotice,
@@ -117,17 +53,9 @@ export default function OrderAnnouncerBar({ onNavigateToOrders }: OrderAnnouncer
   const [showPhoneModal, setShowPhoneModal] = useState(false)
   const [isTestingPhone, setIsTestingPhone] = useState(false)
   const [phoneTestResult, setPhoneTestResult] = useState<string | null>(null)
-  const [selectedPresetId, setSelectedPresetId] = useState('5')
 
   if (!isMounted) {
     return null
-  }
-
-  const currentPreset = TEST_PRESETS.find((p) => p.id === selectedPresetId) || TEST_PRESETS[0]
-
-  const handleTestVoice = () => {
-    const presetOrderType = 'orderType' in currentPreset ? currentPreset.orderType : undefined
-    testVoice(currentPreset.table, currentPreset.items, presetOrderType)
   }
 
   const handleTestPhoneAlarm = async () => {
@@ -257,31 +185,6 @@ export default function OrderAnnouncerBar({ onNavigateToOrders }: OrderAnnouncer
               </>
             )}
           </button>
-
-          {/* Test Voice Button with Presets */}
-          <div className="inline-flex items-center rounded-xl bg-slate-800/80 border border-slate-700/60 p-0.5">
-            <button
-              onClick={handleTestVoice}
-              disabled={isAnnouncing}
-              title="Test the Hindi speech announcement with sample table & items"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-200 hover:text-amber-300 hover:bg-slate-700/60 active:scale-95 disabled:opacity-50 transition-all"
-            >
-              <Play className="w-3 h-3 text-amber-400 fill-amber-400" />
-              <span>Test Voice (आवाज़ टेस्ट)</span>
-            </button>
-            <select
-              value={selectedPresetId}
-              onChange={(e) => setSelectedPresetId(e.target.value)}
-              className="bg-transparent text-[11px] font-medium text-slate-300 border-l border-slate-700/60 px-1.5 py-1 focus:outline-none cursor-pointer max-w-[150px] sm:max-w-none truncate"
-              title="Select sample order with items for test"
-            >
-              {TEST_PRESETS.map((preset) => (
-                <option key={preset.id} value={preset.id} className="bg-slate-900 text-slate-200">
-                  {preset.name}
-                </option>
-              ))}
-            </select>
-          </div>
         </div>
 
         {/* Right: Engine Badge & Browser Notification Permission */}

@@ -29,11 +29,11 @@ export function SplashScreen({
   ]
 
   useEffect(() => {
-    const t0 = setTimeout(() => setPhase('showing'), 40)
-    const s1 = setTimeout(() => setStepIndex(1), 320)
-    const s2 = setTimeout(() => setStepIndex(2), 620)
-    const tLeave = setTimeout(() => setPhase('leaving'), 850)
-    const tEnd = setTimeout(() => onComplete(), 1100)
+    const t0 = setTimeout(() => setPhase('showing'), 20)
+    const s1 = setTimeout(() => setStepIndex(1), 180)
+    const s2 = setTimeout(() => setStepIndex(2), 360)
+    const tLeave = setTimeout(() => setPhase('leaving'), 500)
+    const tEnd = setTimeout(() => onComplete(), 680)
 
     return () => {
       clearTimeout(t0)

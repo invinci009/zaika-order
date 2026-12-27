@@ -33,6 +33,40 @@ export function isValidIndianPhone(raw) {
   return normalizeIndianPhone(raw) !== null
 }
 
+const GENERIC_GUEST_NAMES = new Set([
+  'diner',
+  'vip diner',
+  'guest diner',
+  'vip guest',
+  'royal guest',
+  'walk-in guest',
+  'walk in guest',
+  'guest',
+  'customer',
+  'unknown',
+  'na',
+  'n/a',
+  'none',
+])
+
+/**
+ * Returns true if the supplied customer name is missing, too short, numeric-only,
+ * or a generic placeholder such as "Diner" / "VIP Guest".
+ */
+export function isGenericGuestName(raw) {
+  if (typeof raw !== 'string') return true
+  const trimmed = raw.trim().replace(/\s+/g, ' ')
+  if (trimmed.length < 2) return true
+  if (GENERIC_GUEST_NAMES.has(trimmed.toLowerCase())) return true
+  // Must contain at least one real letter (supports Latin, Devanagari, etc.)
+  if (!/\p{L}/u.test(trimmed)) return true
+  return false
+}
+
+export function isValidGuestName(raw) {
+  return !isGenericGuestName(raw)
+}
+
 /** Mask a phone for customer-facing display: "******3210". Never log full numbers. */
 export function maskPhone(phone10) {
   if (typeof phone10 !== 'string' || phone10.length !== 10) return '••••••––––'
@@ -71,6 +105,142 @@ export function computeQuote(lines, taxRateBps, chargePaise) {
   const tax = Math.round((subtotal * taxRateBps) / 10000)
   const total = subtotal + tax + chargePaise
   return { subtotalPaise: subtotal, taxPaise: tax, chargePaise, totalPaise: total }
+}
+
+// ---------------------------------------------------------------------------
+// Coupons & Royal Points Discount Rules (single source of truth)
+// ---------------------------------------------------------------------------
+
+export const ROYAL_POINTS_INSTANT_TICKET = {
+  rewardId: 'royal-50-off',
+  rewardName: '50 Royal Points (₹50 OFF)',
+  pointsCost: 50,
+  discountPaise: 5000,
+  discountRupees: 50,
+}
+
+export const COUPON_CATALOG = [
+  {
+    code: 'ZAIKA25',
+    badge: 'POPULAR',
+    title: '25% OFF up to ₹150',
+    subtitle: 'Valid on orders above ₹499 • Biryani, Tandoor & Curries',
+    type: 'percent',
+    value: 25,
+    maxDiscount: 150,
+    maxDiscountPaise: 15000,
+    minOrder: 499,
+    minOrderPaise: 49900,
+    dineInOnly: false,
+  },
+  {
+    code: 'TABLE10',
+    badge: 'DINE-IN',
+    title: 'Flat ₹60 OFF on Table Orders',
+    subtitle: 'Valid on dine-in orders above ₹349',
+    type: 'flat',
+    value: 60,
+    valuePaise: 6000,
+    maxDiscount: 60,
+    maxDiscountPaise: 6000,
+    minOrder: 349,
+    minOrderPaise: 34900,
+    dineInOnly: true,
+  },
+  {
+    code: 'ZAIKA40',
+    badge: 'PERK',
+    title: 'Flat ₹40 OFF on Orders',
+    subtitle: 'Valid on orders above ₹249',
+    type: 'flat',
+    value: 40,
+    valuePaise: 4000,
+    maxDiscount: 40,
+    maxDiscountPaise: 4000,
+    minOrder: 249,
+    minOrderPaise: 24900,
+    dineInOnly: false,
+  },
+]
+
+export function evaluateCoupon(rawCode, { subtotalPaise = 0, orderType = 'DINE_IN' } = {}) {
+  const code = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : ''
+  if (!code) {
+    return { valid: false, code: 'INVALID_CODE', message: 'Enter a promo code.', discountPaise: 0, coupon: null }
+  }
+  const coupon = COUPON_CATALOG.find((c) => c.code === code) || null
+  if (!coupon) {
+    return {
+      valid: false,
+      code: 'INVALID_CODE',
+      message: `Promo code "${code}" is invalid. Try ZAIKA25, TABLE10, or ZAIKA40.`,
+      discountPaise: 0,
+      coupon: null,
+    }
+  }
+  if (coupon.dineInOnly && orderType === 'PARCEL') {
+    return {
+      valid: false,
+      code: 'DINE_IN_ONLY',
+      message: `${coupon.code} is valid on Dine-In table orders only.`,
+      discountPaise: 0,
+      coupon,
+    }
+  }
+  const sub = Math.max(0, Math.round(Number(subtotalPaise) || 0))
+  if (sub < coupon.minOrderPaise) {
+    const needed = Math.ceil((coupon.minOrderPaise - sub) / 100)
+    return {
+      valid: false,
+      code: 'MIN_ORDER',
+      message: `Add ₹${needed} more to unlock ${coupon.code} (min order ₹${coupon.minOrder}).`,
+      discountPaise: 0,
+      coupon,
+    }
+  }
+  let rawDiscount = 0
+  if (coupon.type === 'percent') {
+    rawDiscount = Math.round((sub * coupon.value) / 100)
+    if (coupon.maxDiscountPaise > 0) rawDiscount = Math.min(rawDiscount, coupon.maxDiscountPaise)
+  } else {
+    rawDiscount = coupon.valuePaise ?? coupon.maxDiscountPaise
+  }
+  const discountPaise = Math.min(sub, Math.max(0, rawDiscount))
+  return { valid: true, code: 'OK', message: `${coupon.code} applied!`, discountPaise, coupon }
+}
+
+/**
+ * Compute an authoritative quote after applying coupon and/or loyalty discounts.
+ * Tax is calculated on the post-discount taxable subtotal (matching cart UI).
+ */
+export function computeQuoteWithDiscounts(
+  lines,
+  taxRateBps,
+  chargePaise,
+  { couponDiscountPaise = 0, loyaltyDiscountPaise = 0 } = {}
+) {
+  let subtotalPaise = 0
+  for (const line of lines) {
+    const unit = line.item.pricePaise + line.selections.reduce((s, o) => s + o.pricePaise, 0)
+    subtotalPaise += unit * line.quantity
+  }
+  const appliedCouponPaise = Math.min(subtotalPaise, Math.max(0, Math.round(Number(couponDiscountPaise) || 0)))
+  const remainingAfterCoupon = Math.max(0, subtotalPaise - appliedCouponPaise)
+  const appliedLoyaltyPaise = Math.min(remainingAfterCoupon, Math.max(0, Math.round(Number(loyaltyDiscountPaise) || 0)))
+  const discountPaise = appliedCouponPaise + appliedLoyaltyPaise
+  const taxablePaise = Math.max(0, subtotalPaise - discountPaise)
+  const taxPaise = Math.round((taxablePaise * taxRateBps) / 10000)
+  const totalPaise = taxablePaise + taxPaise + chargePaise
+  return {
+    subtotalPaise,
+    couponDiscountPaise: appliedCouponPaise,
+    loyaltyDiscountPaise: appliedLoyaltyPaise,
+    discountPaise,
+    taxablePaise,
+    taxPaise,
+    chargePaise,
+    totalPaise,
+  }
 }
 
 // ---------------------------------------------------------------------------

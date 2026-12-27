@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from 'react'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
-import { BarChart3, Loader2 } from 'lucide-react'
+import { BarChart3 } from 'lucide-react'
 import { formatPaise } from '@/lib/ordering/rules.mjs'
+import { DashboardTabSkeleton } from '@/components/ui/SkeletonLoaders'
 
 interface ReportBestSeller {
   name: string
@@ -47,9 +48,7 @@ export default function ReportsTab() {
   }, [])
 
   if (loading) {
-    return (
-      <div className="py-16 text-center text-slate-400"><Loader2 className="w-7 h-7 mx-auto animate-spin text-amber-500" /></div>
-    )
+    return <DashboardTabSkeleton variant="metrics" />
   }
   if (!data) {
     return <div className="py-16 text-center text-slate-400 text-sm">Reports unavailable.</div>
