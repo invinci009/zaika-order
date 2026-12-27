@@ -27,6 +27,29 @@ import {
   getHindiServiceAnnouncement,
   SERVICE_REQUEST_ENGLISH_LABELS,
 } from '@/lib/ordering/hindiAnnouncement.mjs'
+import {
+  type PrinterPrefs,
+  type PrintableOrder,
+  type PrintHistoryEntry,
+  type PrintTicketKind,
+  type UsbDeviceLike,
+  loadPrinterPrefs,
+  savePrinterPrefs,
+  subscribePrinterPrefs,
+  getDefaultPrinterPrefs,
+  isWebUsbSupported,
+  getPairedUsbPrinter,
+  connectUsbPrinter,
+  subscribeUsbDeviceChanges,
+  getAutoPrintTabId,
+  tryClaimAutoPrintLeader,
+  releaseAutoPrintLeader,
+  hasAutoPrintedOrder,
+  markAutoPrintedOrder,
+  getTicketKindsForAuto,
+  smartPrintTicket,
+  smartPrintOrderAuto,
+} from '@/lib/ordering/thermalPrint'
 import { Volume2, Bell } from 'lucide-react'
 
 export interface IncomingOrderInfo {
@@ -75,6 +98,13 @@ export type AnnouncementQueueItem =
   | { kind: 'order'; payload: IncomingOrderInfo }
   | { kind: 'service'; payload: IncomingServiceRequestInfo }
 
+export interface PollHealthState {
+  status: 'ok' | 'offline' | 'auth_error' | 'server_error'
+  consecutiveFailures: number
+  lastSuccessAt: number | null
+  message?: string
+}
+
 interface OrderAnnouncerContextType {
   isVoiceEnabled: boolean
   toggleVoice: (enabled?: boolean) => void
@@ -97,6 +127,18 @@ interface OrderAnnouncerContextType {
   refreshActiveOrders: () => Promise<void>
   isSyncing: boolean
   audioUnlocked: boolean
+  printerPrefs: PrinterPrefs
+  updatePrinterPrefs: (patch: Partial<PrinterPrefs>) => void
+  usbSupported: boolean
+  usbDevice: UsbDeviceLike | null
+  connectUsb: () => Promise<UsbDeviceLike>
+  lastAutoPrintNotice: { ok: boolean; text: string; at: number } | null
+  dismissAutoPrintNotice: () => void
+  isAutoPrintLeader: boolean
+  wakeLockActive: boolean
+  pollHealth: PollHealthState
+  printHistory: PrintHistoryEntry[]
+  reprintOrder: (order: PrintableOrder, explicitKinds?: PrintTicketKind[]) => Promise<void>
 }
 
 const OrderAnnouncerContext = createContext<OrderAnnouncerContextType | null>(null)
@@ -136,6 +178,8 @@ const DEFAULT_ENGINE_STATUS: VoiceEngineStatus = {
   notificationPermission: 'unsupported',
 }
 
+const noopSubscribe = () => () => {}
+
 export function OrderAnnouncerProvider({ children }: { children: React.ReactNode }) {
   const isVoiceEnabled = useSyncExternalStore(
     subscribeToVoiceStorage,
@@ -143,7 +187,11 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
     getVoiceServerSnapshot
   )
 
-  const [isMounted, setIsMounted] = useState<boolean>(false)
+  const isMounted = useSyncExternalStore(
+    noopSubscribe,
+    () => true,
+    () => false
+  )
   const [activeOrders, setActiveOrders] = useState<IncomingOrderInfo[]>([])
   const [serviceRequests, setServiceRequests] = useState<IncomingServiceRequestInfo[]>([])
   const [isSyncing, setIsSyncing] = useState<boolean>(false)
@@ -335,6 +383,353 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
     setIsAnnouncing(false)
   }, [isVoiceEnabled])
 
+  const printerPrefs = useSyncExternalStore(
+    subscribePrinterPrefs,
+    loadPrinterPrefs,
+    getDefaultPrinterPrefs
+  )
+  const [usbSupported, setUsbSupported] = useState<boolean>(false)
+  const [usbDevice, setUsbDevice] = useState<UsbDeviceLike | null>(null)
+  const [isAutoPrintLeader, setIsAutoPrintLeader] = useState<boolean>(true)
+  const [wakeLockActive, setWakeLockActive] = useState<boolean>(false)
+  const [printHistory, setPrintHistory] = useState<PrintHistoryEntry[]>([])
+  const [pollHealth, setPollHealth] = useState<PollHealthState>({
+    status: 'ok',
+    consecutiveFailures: 0,
+    lastSuccessAt: null,
+  })
+  const [lastAutoPrintNotice, setLastAutoPrintNotice] = useState<{
+    ok: boolean
+    text: string
+    at: number
+  } | null>(null)
+
+  const printerPrefsRef = useRef<PrinterPrefs>(printerPrefs)
+  const usbDeviceRef = useRef<UsbDeviceLike | null>(null)
+  const broadcastRef = useRef<BroadcastChannel | null>(null)
+
+  useEffect(() => {
+    printerPrefsRef.current = printerPrefs
+  }, [printerPrefs])
+
+  // WebUSB initial discovery + automatic plug/unplug self-healing
+  useEffect(() => {
+    let active = true
+    const refreshUsb = async () => {
+      const supported = isWebUsbSupported()
+      if (!active) return
+      setUsbSupported(supported)
+      if (!supported) {
+        usbDeviceRef.current = null
+        setUsbDevice(null)
+        return
+      }
+      const dev = await getPairedUsbPrinter()
+      if (!active) return
+      usbDeviceRef.current = dev
+      setUsbDevice(dev)
+    }
+
+    Promise.resolve().then(() => {
+      if (active) void refreshUsb()
+    })
+    const unsubscribeUsb = subscribeUsbDeviceChanges(() => {
+      if (active) void refreshUsb()
+    })
+    return () => {
+      active = false
+      unsubscribeUsb()
+    }
+  }, [])
+
+  // Cross-tab leader election & BroadcastChannel sync so multiple dashboard tabs never double-print
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const tabId = getAutoPrintTabId()
+    let active = true
+
+    const syncLeader = () => {
+      if (!active) return
+      setIsAutoPrintLeader(tryClaimAutoPrintLeader(tabId))
+    }
+
+    Promise.resolve().then(syncLeader)
+    const timer = window.setInterval(syncLeader, 4000)
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel('pmz_autoprint_bus')
+        broadcastRef.current = ch
+        ch.onmessage = (ev: MessageEvent<{ type?: string; id?: string; entry?: PrintHistoryEntry }>) => {
+          if (ev.data?.type === 'printed' && ev.data.id) {
+            markAutoPrintedOrder(ev.data.id)
+          } else if (ev.data?.type === 'history' && ev.data.entry) {
+            const incomingEntry = ev.data.entry
+            setPrintHistory((prev) =>
+              [incomingEntry, ...prev.filter((x) => x.id !== incomingEntry.id)].slice(0, 10)
+            )
+          }
+        }
+      } catch {
+        /* BroadcastChannel unavailable */
+      }
+    }
+
+    const onUnload = () => {
+      releaseAutoPrintLeader(tabId)
+    }
+    window.addEventListener('storage', syncLeader)
+    window.addEventListener('beforeunload', onUnload)
+    window.addEventListener('pagehide', onUnload)
+
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      window.removeEventListener('storage', syncLeader)
+      window.removeEventListener('beforeunload', onUnload)
+      window.removeEventListener('pagehide', onUnload)
+      releaseAutoPrintLeader(tabId)
+      try {
+        broadcastRef.current?.close()
+      } catch {
+        /* ignore */
+      }
+      broadcastRef.current = null
+    }
+  }, [])
+
+  // Keep counter PC / Android screen awake while Auto-Print is active
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || typeof document === 'undefined') return
+    const wakeLockApi = (navigator as unknown as {
+      wakeLock?: { request: (type: 'screen') => Promise<{ released: boolean; release: () => Promise<void> }> }
+    }).wakeLock
+    if (!wakeLockApi) return
+
+    let active = true
+    let sentinel: { released: boolean; release: () => Promise<void> } | null = null
+
+    const acquire = async () => {
+      const p = printerPrefsRef.current
+      if (!active || p.autoPrintTrigger !== 'on_arrive' || !p.keepAwake) {
+        if (sentinel && !sentinel.released) {
+          await sentinel.release().catch(() => {})
+          sentinel = null
+        }
+        if (active) setWakeLockActive(false)
+        return
+      }
+      if (document.visibilityState !== 'visible') return
+      try {
+        sentinel = await wakeLockApi.request('screen')
+        if (active) setWakeLockActive(true)
+      } catch {
+        if (active) setWakeLockActive(false)
+      }
+    }
+
+    Promise.resolve().then(acquire)
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void acquire()
+      }
+    }
+    document.addEventListener('visibilitychange', onVis)
+
+    return () => {
+      active = false
+      document.removeEventListener('visibilitychange', onVis)
+      if (sentinel && !sentinel.released) {
+        void sentinel.release().catch(() => {})
+      }
+    }
+  }, [printerPrefs.autoPrintTrigger, printerPrefs.keepAwake])
+
+  const updatePrinterPrefs = useCallback((patch: Partial<PrinterPrefs>) => {
+    const curr = loadPrinterPrefs()
+    const nextTrigger = patch.autoPrintTrigger ?? curr.autoPrintTrigger
+    const nextEnabledAt =
+      nextTrigger === 'on_arrive'
+        ? curr.autoPrintTrigger === 'on_arrive' && curr.autoPrintEnabledAt > 0
+          ? curr.autoPrintEnabledAt
+          : Date.now()
+        : 0
+    const next: PrinterPrefs = {
+      ...curr,
+      ...patch,
+      autoPrintEnabledAt: patch.autoPrintEnabledAt ?? nextEnabledAt,
+    }
+    savePrinterPrefs(next)
+  }, [])
+
+  const connectUsb = useCallback(async () => {
+    const dev = await connectUsbPrinter()
+    usbDeviceRef.current = dev
+    setUsbDevice(dev)
+    updatePrinterPrefs({ preferWebUsb: true })
+    return dev
+  }, [updatePrinterPrefs])
+
+  const dismissAutoPrintNotice = useCallback(() => {
+    setLastAutoPrintNotice(null)
+  }, [])
+
+  const toPrintableOrder = useCallback((order: IncomingOrderInfo): PrintableOrder => {
+    return {
+      id: order.id,
+      orderNumber: order.orderNumber,
+      orderType: order.orderType,
+      tableLabel: order.tableLabel,
+      customerName: order.customerName || 'Walk-in Guest',
+      customerPhone: order.customerPhone || '',
+      notes: order.notes,
+      items: order.items || [],
+      subtotalPaise: order.subtotalPaise,
+      taxPaise: order.taxPaise,
+      chargePaise: order.chargePaise,
+      totalPaise: order.totalPaise ?? 0,
+      paidPaise: order.paidPaise ?? 0,
+      refundedPaise: order.refundedPaise ?? 0,
+      paymentStatus: order.paymentStatus || 'UNPAID',
+      createdAt: order.createdAt || new Date().toISOString(),
+      loyalty: order.loyalty,
+    }
+  }, [])
+
+  const pushHistoryAndNotice = useCallback(
+    (entry: PrintHistoryEntry) => {
+      setPrintHistory((prev) =>
+        [entry, ...prev.filter((x) => x.id !== entry.id)].slice(0, 10)
+      )
+      try {
+        broadcastRef.current?.postMessage({ type: 'history', entry })
+      } catch {
+        /* ignore */
+      }
+      setLastAutoPrintNotice({
+        ok: entry.status === 'ok',
+        text: entry.message,
+        at: entry.at,
+      })
+      window.setTimeout(() => {
+        setLastAutoPrintNotice((curr) => (curr?.text === entry.message ? null : curr))
+      }, 6500)
+    },
+    []
+  )
+
+  const reprintOrder = useCallback(
+    async (order: PrintableOrder, explicitKinds?: PrintTicketKind[]) => {
+      const prefs = loadPrinterPrefs()
+      const kinds = explicitKinds && explicitKinds.length > 0
+        ? explicitKinds
+        : getTicketKindsForAuto(prefs.autoPrintWhat)
+      let mode: 'usb' | 'browser' = 'browser'
+      let warning: string | undefined
+
+      try {
+        for (const kind of kinds) {
+          const res = await smartPrintTicket(order, kind, prefs, usbDeviceRef.current)
+          mode = res.mode
+          if (res.warning && !warning) warning = res.warning
+        }
+        const whatLabel =
+          kinds.length === 2 ? 'KOT + Bill' : kinds[0] === 'receipt' ? 'Bill' : 'KOT'
+        pushHistoryAndNotice({
+          id: `${order.id}:reprint:${Date.now()}`,
+          order,
+          kinds,
+          mode,
+          status: warning ? 'warning' : 'ok',
+          message: warning
+            ? `${order.orderNumber}: ${warning}`
+            : `Reprinted ${whatLabel} for ${order.orderNumber}`,
+          at: Date.now(),
+        })
+      } catch (err) {
+        pushHistoryAndNotice({
+          id: `${order.id}:err:${Date.now()}`,
+          order,
+          kinds,
+          mode,
+          status: 'error',
+          message:
+            err instanceof Error
+              ? `Reprint failed for ${order.orderNumber}: ${err.message}`
+              : `Reprint failed for ${order.orderNumber}`,
+          at: Date.now(),
+        })
+      }
+    },
+    [pushHistoryAndNotice]
+  )
+
+  const triggerAutoPrintOnArrival = useCallback(
+    async (order: IncomingOrderInfo) => {
+      const prefs = loadPrinterPrefs()
+      if (prefs.autoPrintTrigger !== 'on_arrive') return
+      if (order.fulfilment !== 'RECEIVED') return
+
+      // Ensure only ONE tab in this browser profile executes the print
+      const isLeader = tryClaimAutoPrintLeader(getAutoPrintTabId())
+      setIsAutoPrintLeader(isLeader)
+      if (!isLeader) return
+
+      if (hasAutoPrintedOrder(order.id)) return
+      if (order.createdAt) {
+        const ageMs = Date.now() - new Date(order.createdAt).getTime()
+        if (Number.isFinite(ageMs) && ageMs > 15 * 60 * 1000) return
+      }
+
+      markAutoPrintedOrder(order.id)
+      try {
+        broadcastRef.current?.postMessage({ type: 'printed', id: order.id })
+      } catch {
+        /* ignore */
+      }
+
+      const printable = toPrintableOrder(order)
+
+      try {
+        const res = await smartPrintOrderAuto(printable, prefs, usbDeviceRef.current)
+        const whatLabel =
+          res.printedKinds.length === 2
+            ? 'KOT + Bill'
+            : res.printedKinds[0] === 'receipt'
+            ? 'Bill'
+            : 'KOT'
+        const msgText = res.warning
+          ? `${order.orderNumber}: ${res.warning}`
+          : `Auto-printed ${whatLabel} for ${order.orderNumber} (${
+              res.mode === 'usb' ? 'USB' : prefs.paperWidth
+            })`
+        pushHistoryAndNotice({
+          id: `${order.id}:${Date.now()}`,
+          order: printable,
+          kinds: res.printedKinds,
+          mode: res.mode,
+          status: res.warning ? 'warning' : 'ok',
+          message: msgText,
+          at: Date.now(),
+        })
+      } catch (err) {
+        pushHistoryAndNotice({
+          id: `${order.id}:err:${Date.now()}`,
+          order: printable,
+          kinds: getTicketKindsForAuto(prefs.autoPrintWhat),
+          mode: prefs.preferWebUsb && usbDeviceRef.current ? 'usb' : 'browser',
+          status: 'error',
+          message:
+            err instanceof Error
+              ? `Auto-print failed for ${order.orderNumber}: ${err.message}`
+              : `Auto-print failed for ${order.orderNumber}`,
+          at: Date.now(),
+        })
+      }
+    },
+    [pushHistoryAndNotice, toPrintableOrder]
+  )
+
   // Core trigger to announce an order
   const announceOrderDirectly = useCallback(
     async (order: IncomingOrderInfo) => {
@@ -342,10 +737,11 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
       announcedOrderIds.current.add(order.id)
       knownOrderIds.current.add(order.id)
 
+      void triggerAutoPrintOnArrival(order)
       queueRef.current.push({ kind: 'order', payload: order })
       drainAnnouncementQueue()
     },
-    [drainAnnouncementQueue]
+    [drainAnnouncementQueue, triggerAutoPrintOnArrival]
   )
 
   // Core trigger to announce a service request / waiter call
@@ -392,25 +788,32 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
     }
   }, [announceOrderDirectly, announceServiceDirectly])
 
-  // Keep-alive heartbeat: ping /api/auth/session every 15 minutes to keep restaurant session active indefinitely
+  // Keep-alive heartbeat: ping /api/auth/session every 10 minutes to keep restaurant session active indefinitely
   useEffect(() => {
     if (typeof window === 'undefined') return
     const pingSession = async () => {
       try {
-        await fetch('/api/auth/session', { cache: 'no-store' })
+        const res = await fetch('/api/auth/session', { cache: 'no-store' })
+        if (res.status === 401) {
+          setPollHealth({
+            status: 'auth_error',
+            consecutiveFailures: 1,
+            lastSuccessAt: null,
+            message: 'Admin login session expired — please sign in again so Auto-Print stays active.',
+          })
+        }
         if (window.AndroidTTS && typeof window.AndroidTTS.syncCookies === 'function') {
           window.AndroidTTS.syncCookies()
         }
       } catch {}
     }
     pingSession()
-    const timer = setInterval(pingSession, 15 * 60 * 1000)
+    const timer = setInterval(pingSession, 10 * 60 * 1000)
     return () => clearInterval(timer)
   }, [])
 
-  // Safely mount and listen for speech synthesis voices, audio unlock, and Android native TTS bridge
+  // Listen for speech synthesis voices, audio unlock, and Android native TTS bridge
   useEffect(() => {
-    setIsMounted(true)
     if (typeof window === 'undefined') return
 
     const updateEngine = () => {
@@ -418,16 +821,16 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
       setAudioUnlocked(getIsAudioUnlocked())
     }
 
-    updateEngine()
-
     if ('speechSynthesis' in window) {
       window.speechSynthesis.addEventListener('voiceschanged', updateEngine)
     }
     window.addEventListener('rp-audio-unlocked', updateEngine)
 
+    const initialTimer = setTimeout(updateEngine, 0)
     const timer = setTimeout(updateEngine, 500)
 
     return () => {
+      clearTimeout(initialTimer)
       clearTimeout(timer)
       if ('speechSynthesis' in window) {
         window.speechSynthesis.removeEventListener('voiceschanged', updateEngine)
@@ -527,11 +930,39 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
       })
 
       if (res.status === 304) {
+        setPollHealth((prev) =>
+          prev.status === 'ok' && prev.consecutiveFailures === 0
+            ? prev
+            : { status: 'ok', consecutiveFailures: 0, lastSuccessAt: Date.now() }
+        )
+        setIsSyncing(false)
+        return
+      }
+
+      if (res.status === 401) {
+        setPollHealth({
+          status: 'auth_error',
+          consecutiveFailures: 1,
+          lastSuccessAt: null,
+          message: 'Session expired — sign in again to keep receiving & auto-printing orders.',
+        })
         setIsSyncing(false)
         return
       }
 
       if (!res.ok) {
+        setPollHealth((prev) => {
+          const nextFail = prev.consecutiveFailures + 1
+          return {
+            status: 'server_error',
+            consecutiveFailures: nextFail,
+            lastSuccessAt: prev.lastSuccessAt,
+            message:
+              nextFail >= 2
+                ? `Temporary sync error (HTTP ${res.status}) — retrying automatically…`
+                : prev.message,
+          }
+        })
         setIsSyncing(false)
         return
       }
@@ -545,14 +976,38 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
         return
       }
 
+      setPollHealth({
+        status: 'ok',
+        consecutiveFailures: 0,
+        lastSuccessAt: Date.now(),
+      })
       setActiveOrders(data)
 
       const currentIds = new Set<string>(data.map((o) => o.id))
 
       if (isInitialFetch.current) {
         knownOrderIds.current = currentIds
-        currentIds.forEach((id) => announcedOrderIds.current.add(id))
         isInitialFetch.current = false
+        currentIds.forEach((id) => announcedOrderIds.current.add(id))
+
+        // Catch up any unprinted RECEIVED order that arrived in the last 3 minutes after Auto-Print was turned ON
+        // (protects against page refreshes / network reconnects dropping an incoming print).
+        const prefs = loadPrinterPrefs()
+        if (prefs.autoPrintTrigger === 'on_arrive' && prefs.autoPrintEnabledAt > 0) {
+          const cutoffMs = Math.max(prefs.autoPrintEnabledAt, Date.now() - 3 * 60 * 1000)
+          const missedRecent = data
+            .filter((o) => {
+              if (o.fulfilment !== 'RECEIVED') return false
+              if (hasAutoPrintedOrder(o.id)) return false
+              const createdMs = o.createdAt ? new Date(o.createdAt).getTime() : 0
+              return Number.isFinite(createdMs) && createdMs >= cutoffMs
+            })
+            .reverse()
+          for (const recent of missedRecent) {
+            void triggerAutoPrintOnArrival(recent)
+          }
+        }
+
         setIsSyncing(false)
         return
       }
@@ -564,25 +1019,30 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
       currentIds.forEach((id) => knownOrderIds.current.add(id))
 
       if (freshOrders.length > 0) {
-        for (const fresh of freshOrders) {
-          announceOrderDirectly({
-            id: fresh.id,
-            orderNumber: fresh.orderNumber,
-            orderType: fresh.orderType,
-            tableLabel: fresh.tableLabel,
-            totalPaise: fresh.totalPaise,
-            fulfilment: fresh.fulfilment,
-            items: fresh.items,
-            itemCount: fresh.itemCount,
-          })
+        // Print oldest-first if multiple orders arrived together
+        for (const fresh of [...freshOrders].reverse()) {
+          announceOrderDirectly(fresh)
         }
       }
     } catch {
-      // network retry on next tick
+      const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine
+      setPollHealth((prev) => {
+        const nextFail = prev.consecutiveFailures + 1
+        return {
+          status: isOnline ? 'server_error' : 'offline',
+          consecutiveFailures: nextFail,
+          lastSuccessAt: prev.lastSuccessAt,
+          message: !isOnline
+            ? 'Counter PC is offline — waiting for internet to resume Auto-Print.'
+            : nextFail >= 2
+            ? 'Network unreachable — retrying live order sync automatically…'
+            : prev.message,
+        }
+      })
     } finally {
       setIsSyncing(false)
     }
-  }, [announceOrderDirectly])
+  }, [announceOrderDirectly, triggerAutoPrintOnArrival])
 
   // Real-time Service Requests Poller (Waiter Calls, Drinking Water, Bill)
   const pollServiceRequests = useCallback(async () => {
@@ -635,17 +1095,21 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
   }, [pollActiveOrders, pollServiceRequests])
 
   useEffect(() => {
-    pollActiveOrders()
-    pollServiceRequests()
-
     let timer: NodeJS.Timeout
     let active = true
+
+    Promise.resolve().then(() => {
+      if (!active) return
+      pollActiveOrders()
+      pollServiceRequests()
+    })
 
     const scheduleNext = () => {
       if (!active) return
       const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
-      // 6s when dashboard is active on screen; back off to 25s when browser tab is hidden/minimized
-      const delayMs = isHidden ? 25000 : 6000
+      // 6s when active; if auto-print on arrival is enabled, keep hidden poll at 10s so incoming orders still print promptly
+      const hiddenDelayMs = printerPrefsRef.current.autoPrintTrigger === 'on_arrive' ? 10000 : 25000
+      const delayMs = isHidden ? hiddenDelayMs : 6000
       timer = setTimeout(async () => {
         await Promise.allSettled([pollActiveOrders(), pollServiceRequests()])
         scheduleNext()
@@ -660,9 +1124,18 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
       pollActiveOrders()
       pollServiceRequests()
     }
+    const onOffline = () => {
+      setPollHealth((prev) => ({
+        status: 'offline',
+        consecutiveFailures: Math.max(1, prev.consecutiveFailures),
+        lastSuccessAt: prev.lastSuccessAt,
+        message: 'Counter PC is offline — Auto-Print will resume automatically on reconnect.',
+      }))
+    }
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('focus', onVisible)
     window.addEventListener('online', onVisible)
+    window.addEventListener('offline', onOffline)
 
     return () => {
       active = false
@@ -670,6 +1143,7 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
       window.removeEventListener('online', onVisible)
+      window.removeEventListener('offline', onOffline)
     }
   }, [pollActiveOrders, pollServiceRequests])
 
@@ -695,6 +1169,18 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
         refreshActiveOrders,
         isSyncing,
         audioUnlocked,
+        printerPrefs,
+        updatePrinterPrefs,
+        usbSupported,
+        usbDevice,
+        connectUsb,
+        lastAutoPrintNotice,
+        dismissAutoPrintNotice,
+        isAutoPrintLeader,
+        wakeLockActive,
+        pollHealth,
+        printHistory,
+        reprintOrder,
       }}
     >
       {/* 1. Main Dashboard Content (Guaranteed to be Child 0 on both Server and Client) */}

@@ -1,5 +1,5 @@
 import 'server-only'
-import { FieldValue, type Firestore } from 'firebase-admin/firestore'
+import type { Firestore } from 'firebase-admin/firestore'
 import { getAdminFirestore } from './admin'
 import { getCached, invalidateCache } from '../cache'
 import { bumpSyncState, ensureScopeFresh, getSyncState } from './syncCoordinator'
@@ -752,7 +752,7 @@ export function patchActiveOrdersCacheOnPayment(orderId: string, paymentStatus: 
   if (existingIdx !== -1) {
     activeOrdersCache.orders[existingIdx] = {
       ...activeOrdersCache.orders[existingIdx],
-      paymentStatus: paymentStatus as any,
+      paymentStatus: paymentStatus as Order['paymentStatus'],
       paidPaise: paidPaise ?? activeOrdersCache.orders[existingIdx].paidPaise,
       refundedPaise: refundedPaise ?? activeOrdersCache.orders[existingIdx].refundedPaise,
       updatedAt: serverNow(),
@@ -781,6 +781,10 @@ export function invalidateActiveOrdersCache(): void {
 
 export function getActiveOrdersEtag(): string {
   if (activeOrdersCache.fetchedAt === 0 && activeOrdersCache.orders.length === 0) return ''
+  // Require active syncedAt and expire fast-path after 8s so multi-instance
+  // serverless deployments check counters/syncState and pick up remote orders promptly.
+  if (activeOrdersCache.syncedAt === 0) return ''
+  if (Date.now() - activeOrdersCache.fetchedAt >= 8000) return ''
   return activeOrdersCache.etag || computeOrdersEtag(activeOrdersCache.orders)
 }
 
@@ -794,11 +798,11 @@ export async function getOrders(limit = 100): Promise<Order[]> {
 
 /** 
  * Query only currently active kitchen/service orders in real-time.
- * Uses 25-second in-memory coalesced cache and lightweight 1-doc sync check to eliminate collection scans.
+ * Uses 8-second in-memory coalesced cache + lightweight 1-doc sync check to eliminate collection scans.
  */
 export async function getActiveOrders(limit = 50, forceFresh = false): Promise<Order[]> {
   const now = Date.now()
-  const TTL_MS = 25000 // 25 seconds fast-path: 0 Firestore reads
+  const TTL_MS = 8000 // 8 seconds fast-path: 0 Firestore reads; falls through to 10s syncState check
 
   // 1. Fast-path: Return fresh in-memory data if valid and not forced
   if (
@@ -1443,6 +1447,8 @@ export function invalidateActiveServiceRequestsCache(): void {
 
 export function getActiveServiceRequestsEtag(): string {
   if (activeServiceRequestsCache.fetchedAt === 0 && activeServiceRequestsCache.requests.length === 0) return ''
+  if (activeServiceRequestsCache.syncedAt === 0) return ''
+  if (Date.now() - activeServiceRequestsCache.fetchedAt >= 8000) return ''
   return activeServiceRequestsCache.etag || computeServiceRequestsEtag(activeServiceRequestsCache.requests)
 }
 
@@ -1473,7 +1479,7 @@ export async function createServiceRequest(data: {
 
 export async function getServiceRequests(status?: string, limit = 50, forceFresh = false): Promise<ServiceRequest[]> {
   const now = Date.now()
-  const TTL_MS = 25000 // 25 seconds in-memory coalescing; invalidated instantly on any create/update
+  const TTL_MS = 8000 // 8 seconds in-memory coalescing; invalidated instantly on create/update & checked via syncState
 
   if (status === 'OPEN' || !status) {
     if (!forceFresh && activeServiceRequestsCache.fetchedAt > 0 && now - activeServiceRequestsCache.fetchedAt < TTL_MS) {

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import { useRouter, useSearchParams } from 'next/navigation'
 import OverviewTab, { type AnalyticsData } from './OverviewTab'
@@ -54,6 +54,8 @@ import {
   BarChart3,
   Receipt,
   Gift,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react'
 import Link from 'next/link'
 
@@ -112,11 +114,55 @@ export default function DashboardWorkspace({
     }
   }
 
-  const handleTabChange = (tab: TabType) => {
+  const handleTabChange = (tab: TabType, buttonEl?: HTMLButtonElement | null) => {
     setActiveTab(tab)
+    if (buttonEl) {
+      buttonEl.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' })
+    }
     if (typeof window !== 'undefined') {
       window.history.pushState(null, '', `/dashboard?tab=${tab}`)
     }
+  }
+
+  const tabsScrollRef = useRef<HTMLDivElement | null>(null)
+  const [tabScrollState, setTabScrollState] = useState<{ canLeft: boolean; canRight: boolean }>({
+    canLeft: false,
+    canRight: false,
+  })
+
+  const updateTabScrollState = useCallback(() => {
+    const el = tabsScrollRef.current
+    if (!el) return
+    const canLeft = el.scrollLeft > 4
+    const canRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 4
+    setTabScrollState((prev) =>
+      prev.canLeft === canLeft && prev.canRight === canRight ? prev : { canLeft, canRight }
+    )
+  }, [])
+
+  useEffect(() => {
+    const el = tabsScrollRef.current
+    if (!el) return
+    const rafId = window.requestAnimationFrame(updateTabScrollState)
+    const ro =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateTabScrollState) : null
+    ro?.observe(el)
+    window.addEventListener('resize', updateTabScrollState)
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      ro?.disconnect()
+      window.removeEventListener('resize', updateTabScrollState)
+    }
+  }, [updateTabScrollState])
+
+  const slideTabs = (direction: 'left' | 'right') => {
+    const el = tabsScrollRef.current
+    if (!el) return
+    const step = Math.max(240, Math.round(el.clientWidth * 0.6))
+    el.scrollBy({
+      left: direction === 'left' ? -step : step,
+      behavior: 'smooth',
+    })
   }
 
   const handleRefresh = () => {
@@ -224,37 +270,77 @@ export default function DashboardWorkspace({
           </div>
         </div>
 
-        {/* Tab Navigation Buttons - Horizontal Desktop/Tablet Bar */}
-        <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-slate-900/90 border border-slate-800/90 overflow-x-auto no-scrollbar scroll-smooth">
-          {tabs.map((tab) => {
-            const Icon = tab.icon
-            const isActive = activeTab === tab.key
+        {/* Tab Navigation Buttons - Horizontal Desktop/Tablet Bar with Click Sliders */}
+        <div className="relative flex items-center gap-1 p-1 rounded-2xl bg-slate-900/90 border border-slate-800/90 shadow-inner">
+          {(tabScrollState.canLeft || tabScrollState.canRight) && (
+            <button
+              type="button"
+              onClick={() => slideTabs('left')}
+              disabled={!tabScrollState.canLeft}
+              aria-label="Slide tabs left"
+              title="Slide menu tabs left"
+              className={`shrink-0 w-8 h-8 rounded-xl border flex items-center justify-center transition-all duration-150 ${
+                tabScrollState.canLeft
+                  ? 'bg-slate-800/95 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border-slate-700 hover:border-amber-400 shadow-md cursor-pointer active:scale-90'
+                  : 'bg-slate-950/50 text-slate-600 border-slate-800/70 opacity-45 cursor-not-allowed'
+              }`}
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+          )}
 
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => handleTabChange(tab.key)}
-                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all duration-150 cursor-pointer active:scale-95 shrink-0 ${
-                  isActive
-                    ? 'bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 text-white shadow-md shadow-amber-600/25 font-bold'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span>{tab.label}</span>
-                {tab.badge !== undefined && (
-                  <span
-                    className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 leading-none ${
-                      isActive ? 'bg-white/25 text-white' : 'bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {tab.badge}
-                  </span>
-                )}
-              </button>
-            )
-          })}
+          <div
+            ref={tabsScrollRef}
+            onScroll={updateTabScrollState}
+            className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar scroll-smooth"
+          >
+            {tabs.map((tab) => {
+              const Icon = tab.icon
+              const isActive = activeTab === tab.key
+
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={(e) => handleTabChange(tab.key, e.currentTarget)}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all duration-150 cursor-pointer active:scale-95 shrink-0 ${
+                    isActive
+                      ? 'bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 text-white shadow-md shadow-amber-600/25 font-bold'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tab.label}</span>
+                  {tab.badge !== undefined && (
+                    <span
+                      className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 leading-none ${
+                        isActive ? 'bg-white/25 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {tab.badge}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+
+          {(tabScrollState.canLeft || tabScrollState.canRight) && (
+            <button
+              type="button"
+              onClick={() => slideTabs('right')}
+              disabled={!tabScrollState.canRight}
+              aria-label="Slide tabs right"
+              title="Slide menu tabs right"
+              className={`shrink-0 w-8 h-8 rounded-xl border flex items-center justify-center transition-all duration-150 ${
+                tabScrollState.canRight
+                  ? 'bg-slate-800/95 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border-amber-500/40 hover:border-amber-400 shadow-md cursor-pointer active:scale-90'
+                  : 'bg-slate-950/50 text-slate-600 border-slate-800/70 opacity-45 cursor-not-allowed'
+              }`}
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
 

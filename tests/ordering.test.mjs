@@ -331,12 +331,102 @@ describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML
     )
     assert.ok(html80.includes('size: 80mm auto'))
     assert.ok(html80.includes('width: 72mm'))
+    assert.ok(html80.includes('print-color-adjust: exact'))
+    assert.ok(!html80.includes('#222') && !html80.includes('#333'), 'Monochrome thermal HTML must avoid greyscale dithering')
     assert.ok(html80.includes('&lt;script&gt;'), 'Customer name must be HTML-escaped')
     assert.ok(html80.includes('VIP ₹40 Off'))
 
     const html58 = buildThermalPrintHtml(sampleOrder, 'kitchen', '58mm')
     assert.ok(html58.includes('size: 58mm auto'))
     assert.ok(html58.includes('width: 48mm'))
+  })
+
+  it('supports auto-print ticket selection, deduplication, and safe Chrome kiosk .bat generation', async () => {
+    const {
+      getTicketKindsForAuto,
+      hasAutoPrintedOrder,
+      markAutoPrintedOrder,
+      buildWindowsKioskBat,
+      getDefaultPrinterPrefs,
+    } = await import('../src/lib/ordering/thermalPrint.ts')
+
+    assert.deepEqual(getTicketKindsForAuto('kitchen'), ['kitchen'])
+    assert.deepEqual(getTicketKindsForAuto('receipt'), ['receipt'])
+    assert.deepEqual(getTicketKindsForAuto('both'), ['kitchen', 'receipt'])
+
+    const defaults = getDefaultPrinterPrefs()
+    assert.equal(defaults.autoPrintTrigger, 'off')
+    assert.equal(defaults.autoPrintWhat, 'kitchen')
+    assert.equal(defaults.paperWidth, '80mm')
+
+    const uniqueOrderId = `auto-dedupe-test-${Date.now()}`
+    assert.equal(hasAutoPrintedOrder(uniqueOrderId), false)
+    markAutoPrintedOrder(uniqueOrderId)
+    assert.equal(hasAutoPrintedOrder(uniqueOrderId), true)
+
+    const bat = buildWindowsKioskBat('https://zaika.example.com/dashboard?tab=orders')
+    assert.ok(bat.includes('--kiosk-printing'))
+    assert.ok(bat.includes('--disable-background-timer-throttling'))
+    assert.ok(bat.includes('--disable-renderer-backgrounding'))
+    assert.ok(bat.includes('--autoplay-policy=no-user-gesture-required'))
+    assert.ok(bat.includes('msedge.exe'))
+    assert.ok(bat.includes('PMZaikaPOSChrome'))
+    assert.ok(bat.includes('https://zaika.example.com/dashboard?tab=orders'))
+
+    const sanitizedBat = buildWindowsKioskBat('javascript:alert(1)&calc.exe')
+    assert.ok(!sanitizedBat.includes('alert'))
+    assert.ok(!sanitizedBat.includes('calc.exe'))
+    assert.ok(sanitizedBat.includes('https://localhost:3000/dashboard?tab=orders'))
+  })
+
+  it('enforces multi-tab auto-print leader election and server active-orders ETag freshness bounds', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const {
+      tryClaimAutoPrintLeader,
+      releaseAutoPrintLeader,
+      buildThermalPrintHtml,
+    } = await import('../src/lib/ordering/thermalPrint.ts')
+
+    // Simulate browser localStorage to test cross-tab single-leader lock
+    const store = new Map()
+    const prevWindow = globalThis.window
+    globalThis.window = {
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+        removeItem: (k) => store.delete(k),
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    }
+
+    try {
+      assert.equal(tryClaimAutoPrintLeader('tab-a', 10_000), true, 'First tab acquires leader lease')
+      assert.equal(tryClaimAutoPrintLeader('tab-b', 10_000), false, 'Competing second tab is blocked while lease is active')
+      assert.equal(tryClaimAutoPrintLeader('tab-a', 10_000), true, 'Leader tab can renew its own lease')
+      releaseAutoPrintLeader('tab-b')
+      assert.equal(tryClaimAutoPrintLeader('tab-b', 10_000), false, 'Non-leader cannot release leader lock')
+      releaseAutoPrintLeader('tab-a')
+      assert.equal(tryClaimAutoPrintLeader('tab-b', 10_000), true, 'Second tab takes over cleanly once leader releases')
+    } finally {
+      if (prevWindow === undefined) {
+        delete globalThis.window
+      } else {
+        globalThis.window = prevWindow
+      }
+    }
+
+    // Verify server ETag helper expires within 8s so multi-instance serverless picks up remote orders
+    const orderingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firebase/ordering.ts'), 'utf8')
+    assert.ok(orderingSrc.includes('if (activeOrdersCache.syncedAt === 0) return \'\''))
+    assert.ok(orderingSrc.includes('Date.now() - activeOrdersCache.fetchedAt >= 8000'))
+
+    // Verify HTML thermal template keeps tall receipts unclipped across page/roll boundaries
+    const html = buildThermalPrintHtml(sampleOrder, 'receipt', '80mm')
+    assert.ok(html.includes('height: auto !important'))
+    assert.ok(html.includes('break-inside: avoid'))
   })
 })
 

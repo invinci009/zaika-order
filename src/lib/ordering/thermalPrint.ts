@@ -2,6 +2,8 @@ import { formatPaise, formatTableDisplay, isParcelLabel } from './rules.mjs'
 
 export type ThermalPaperWidth = '80mm' | '58mm'
 export type PrintTicketKind = 'kitchen' | 'receipt'
+export type AutoPrintTrigger = 'off' | 'on_arrive' | 'on_accept'
+export type AutoPrintWhat = 'kitchen' | 'receipt' | 'both'
 
 export interface PrintableOrderItem {
   itemName: string
@@ -35,8 +37,25 @@ export interface PrintableOrder {
 
 export interface PrinterPrefs {
   paperWidth: ThermalPaperWidth
+  autoPrintTrigger: AutoPrintTrigger
+  autoPrintWhat: AutoPrintWhat
+  /** Epoch ms when 'on_arrive' was activated (used to catch up recent orders across quick reloads) */
+  autoPrintEnabledAt: number
+  /** Acquire Screen Wake Lock while Auto-Print is active */
+  keepAwake: boolean
+  /** Backwards-compatible flag kept synced with autoPrintTrigger === 'on_accept' */
   autoPrintKotOnAccept: boolean
   preferWebUsb: boolean
+}
+
+export interface PrintHistoryEntry {
+  id: string
+  order: PrintableOrder
+  kinds: PrintTicketKind[]
+  mode: 'usb' | 'browser'
+  status: 'ok' | 'warning' | 'error'
+  message: string
+  at: number
 }
 
 export interface UsbDeviceLike {
@@ -74,10 +93,49 @@ interface UsbManagerLike {
 }
 
 const PREFS_KEY = 'pmz_thermal_printer_prefs_v1'
+const AUTOPRINTED_KEY = 'pmz_autoprinted_ids_v1'
+const LEADER_KEY = 'pmz_autoprint_leader_v1'
+export const PRINTER_PREFS_EVENT = 'pmz-printer-prefs-change'
+
 const DEFAULT_PREFS: PrinterPrefs = {
   paperWidth: '80mm',
+  autoPrintTrigger: 'off',
+  autoPrintWhat: 'kitchen',
+  autoPrintEnabledAt: 0,
+  keepAwake: true,
   autoPrintKotOnAccept: false,
   preferWebUsb: false,
+}
+
+const memoryAutoPrintedIds = new Set<string>()
+let cachedPrefsRaw: string | null = null
+let cachedPrefsSnapshot: PrinterPrefs = DEFAULT_PREFS
+
+function normalizePrinterPrefs(parsed: unknown): PrinterPrefs {
+  const rec = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>
+  const rawTrigger = rec.autoPrintTrigger
+  let autoPrintTrigger: AutoPrintTrigger = 'off'
+  if (rawTrigger === 'on_arrive' || rawTrigger === 'on_accept' || rawTrigger === 'off') {
+    autoPrintTrigger = rawTrigger
+  } else if (rec.autoPrintKotOnAccept === true) {
+    autoPrintTrigger = 'on_accept'
+  }
+  const rawWhat = rec.autoPrintWhat
+  const autoPrintWhat: AutoPrintWhat =
+    rawWhat === 'receipt' || rawWhat === 'both' || rawWhat === 'kitchen' ? rawWhat : 'kitchen'
+  const rawEnabledAt = typeof rec.autoPrintEnabledAt === 'number' && Number.isFinite(rec.autoPrintEnabledAt)
+    ? rec.autoPrintEnabledAt
+    : 0
+  return {
+    paperWidth: rec.paperWidth === '58mm' ? '58mm' : '80mm',
+    autoPrintTrigger,
+    autoPrintWhat,
+    autoPrintEnabledAt:
+      autoPrintTrigger === 'on_arrive' ? rawEnabledAt || Date.now() : 0,
+    keepAwake: rec.keepAwake === false ? false : true,
+    autoPrintKotOnAccept: autoPrintTrigger === 'on_accept',
+    preferWebUsb: Boolean(rec.preferWebUsb),
+  }
 }
 
 export function loadPrinterPrefs(): PrinterPrefs {
@@ -85,12 +143,10 @@ export function loadPrinterPrefs(): PrinterPrefs {
   try {
     const raw = window.localStorage.getItem(PREFS_KEY)
     if (!raw) return DEFAULT_PREFS
-    const parsed = JSON.parse(raw)
-    return {
-      paperWidth: parsed?.paperWidth === '58mm' ? '58mm' : '80mm',
-      autoPrintKotOnAccept: Boolean(parsed?.autoPrintKotOnAccept),
-      preferWebUsb: Boolean(parsed?.preferWebUsb),
-    }
+    if (raw === cachedPrefsRaw) return cachedPrefsSnapshot
+    cachedPrefsRaw = raw
+    cachedPrefsSnapshot = normalizePrinterPrefs(JSON.parse(raw))
+    return cachedPrefsSnapshot
   } catch {
     return DEFAULT_PREFS
   }
@@ -98,10 +154,136 @@ export function loadPrinterPrefs(): PrinterPrefs {
 
 export function savePrinterPrefs(prefs: PrinterPrefs): void {
   if (typeof window === 'undefined') return
+  const normalized = normalizePrinterPrefs({
+    ...prefs,
+    autoPrintEnabledAt:
+      prefs.autoPrintTrigger === 'on_arrive'
+        ? prefs.autoPrintEnabledAt || Date.now()
+        : 0,
+    autoPrintKotOnAccept: prefs.autoPrintTrigger === 'on_accept',
+  })
   try {
-    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
+    const json = JSON.stringify(normalized)
+    cachedPrefsRaw = json
+    cachedPrefsSnapshot = normalized
+    window.localStorage.setItem(PREFS_KEY, json)
   } catch {
     /* ignore storage quota failures */
+  }
+  window.dispatchEvent(new Event(PRINTER_PREFS_EVENT))
+}
+
+let tabInstanceId: string | null = null
+export function getAutoPrintTabId(): string {
+  if (tabInstanceId) return tabInstanceId
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    tabInstanceId = crypto.randomUUID()
+  } else {
+    tabInstanceId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  }
+  return tabInstanceId
+}
+
+/**
+ * Coordinates multi-tab auto-printing on the same browser profile so only ONE open
+ * dashboard tab acts as the print leader while handing off smoothly if closed.
+ */
+export function tryClaimAutoPrintLeader(tabId: string, leaseMs = 12_000): boolean {
+  if (typeof window === 'undefined') return true
+  try {
+    const now = Date.now()
+    const raw = window.localStorage.getItem(LEADER_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { tabId?: string; expiresAt?: number }
+      if (parsed.tabId && parsed.tabId !== tabId && (parsed.expiresAt || 0) > now) {
+        return false
+      }
+    }
+    window.localStorage.setItem(LEADER_KEY, JSON.stringify({ tabId, expiresAt: now + leaseMs }))
+    const verify = window.localStorage.getItem(LEADER_KEY)
+    if (!verify) return true
+    const verified = JSON.parse(verify) as { tabId?: string }
+    return verified.tabId === tabId
+  } catch {
+    return true
+  }
+}
+
+export function releaseAutoPrintLeader(tabId: string): void {
+  if (typeof window === 'undefined') return
+  try {
+    const raw = window.localStorage.getItem(LEADER_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as { tabId?: string }
+    if (parsed.tabId === tabId) {
+      window.localStorage.removeItem(LEADER_KEY)
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export function subscribeUsbDeviceChanges(onChange: () => void): () => void {
+  if (typeof navigator === 'undefined') return () => {}
+  const usb = (navigator as unknown as {
+    usb?: {
+      addEventListener?: (t: string, cb: () => void) => void
+      removeEventListener?: (t: string, cb: () => void) => void
+    }
+  }).usb
+  if (!usb?.addEventListener || !usb?.removeEventListener) return () => {}
+  usb.addEventListener('connect', onChange)
+  usb.addEventListener('disconnect', onChange)
+  return () => {
+    usb.removeEventListener?.('connect', onChange)
+    usb.removeEventListener?.('disconnect', onChange)
+  }
+}
+
+export function subscribePrinterPrefs(callback: () => void): () => void {
+  if (typeof window === 'undefined') return () => {}
+  const onStorage = (ev: StorageEvent) => {
+    if (!ev.key || ev.key === PREFS_KEY) callback()
+  }
+  window.addEventListener('storage', onStorage)
+  window.addEventListener(PRINTER_PREFS_EVENT, callback)
+  return () => {
+    window.removeEventListener('storage', onStorage)
+    window.removeEventListener(PRINTER_PREFS_EVENT, callback)
+  }
+}
+
+export function hasAutoPrintedOrder(orderId: string): boolean {
+  if (!orderId) return true
+  if (memoryAutoPrintedIds.has(orderId)) return true
+  if (typeof window === 'undefined') return false
+  try {
+    const raw = window.localStorage.getItem(AUTOPRINTED_KEY)
+    if (!raw) return false
+    const list = JSON.parse(raw)
+    if (Array.isArray(list) && list.includes(orderId)) {
+      memoryAutoPrintedIds.add(orderId)
+      return true
+    }
+  } catch {
+    /* ignore storage read errors */
+  }
+  return false
+}
+
+export function markAutoPrintedOrder(orderId: string): void {
+  if (!orderId) return
+  memoryAutoPrintedIds.add(orderId)
+  if (typeof window === 'undefined') return
+  try {
+    const raw = window.localStorage.getItem(AUTOPRINTED_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    const next = Array.isArray(parsed)
+      ? [...parsed.filter((id): id is string => typeof id === 'string' && id !== orderId), orderId].slice(-250)
+      : [orderId]
+    window.localStorage.setItem(AUTOPRINTED_KEY, JSON.stringify(next))
+  } catch {
+    /* ignore storage write errors */
   }
 }
 
@@ -387,7 +569,7 @@ export function buildThermalPrintHtml(
     .map((it) => {
       const opts =
         it.options && it.options.length
-          ? `<div style="font-size:10.5px;color:#333;padding-left:10px;font-style:italic;">+ ${it.options
+          ? `<div style="font-size:${is58 ? '10.5px' : '11px'};color:#000;font-weight:700;padding-left:10px;">+ ${it.options
               .map((x) => escapeHtml(x.optionName))
               .join(', ')}</div>`
           : ''
@@ -398,9 +580,9 @@ export function buildThermalPrintHtml(
             }</span>`
           : ''
       return `
-        <div style="margin-bottom:5px;">
-          <div style="display:flex;justify-content:space-between;gap:8px;font-weight:bold;font-size:${
-            isKitchen ? '13.5px' : '11.5px'
+        <div class="item-row" style="margin-bottom:5px;">
+          <div style="display:flex;justify-content:space-between;gap:8px;font-weight:700;font-size:${
+            isKitchen ? (is58 ? '13px' : '14.5px') : (is58 ? '11.5px' : '12px')
           };">
             <span style="flex:1;word-break:break-word;">${Number(it.quantity) || 0} &times; ${escapeHtml(
               it.itemName
@@ -420,7 +602,19 @@ export function buildThermalPrintHtml(
     <title>${isKitchen ? 'KOT' : 'Receipt'} - ${escapeHtml(o.orderNumber)}</title>
     <style>
       @page { margin: 0; size: ${pageSize}; }
-      * { box-sizing: border-box; }
+      @media print {
+        html, body {
+          height: auto !important;
+          min-height: 0 !important;
+          overflow: visible !important;
+        }
+      }
+      * {
+        box-sizing: border-box;
+        color: #000;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
       html, body {
         margin: 0;
         padding: 0;
@@ -428,18 +622,20 @@ export function buildThermalPrintHtml(
         color: #000;
         width: ${printableWidth};
         font-family: 'Courier New', Courier, monospace, system-ui;
-        font-size: 11.5px;
+        font-size: ${is58 ? '11.5px' : '12px'};
+        font-weight: 700;
         line-height: 1.32;
       }
-      body { padding: 3mm 2mm 6mm; }
+      body { padding: 1mm 2mm 4mm; }
       .center { text-align: center; }
-      .divider { border-top: 1px dashed #000; margin: 6px 0; }
-      .bold { font-weight: bold; }
+      .divider { border-top: 2px dashed #000; margin: 6px 0; }
+      .bold { font-weight: 900; }
+      .item-row, .totals-block { break-inside: avoid; page-break-inside: avoid; }
       .table-badge {
         border: 2px solid #000;
         padding: 4px 6px;
         margin: 6px 0;
-        font-size: ${isKitchen ? '15px' : '13px'};
+        font-size: ${isKitchen ? (is58 ? '14px' : '15.5px') : (is58 ? '12.5px' : '13.5px')};
         font-weight: 900;
         text-align: center;
         letter-spacing: 0.6px;
@@ -449,24 +645,24 @@ export function buildThermalPrintHtml(
   </head>
   <body>
     <div class="center">
-      <h2 style="margin:0;font-size:15px;letter-spacing:0.6px;font-weight:900;">PM ZAIKA RESTAURANT</h2>
+      <h2 style="margin:0;font-size:${is58 ? '14px' : '16px'};letter-spacing:0.6px;font-weight:900;">PM ZAIKA RESTAURANT</h2>
       ${
         !isKitchen
-          ? `<div style="font-size:9px;color:#222;margin-top:2px;">Shersha Road, Gur Ki Mandi, Infront of Bank of India, Patna - 800007</div>`
+          ? `<div style="font-size:${is58 ? '10px' : '10.5px'};color:#000;font-weight:700;margin-top:2px;">Shersha Road, Gur Ki Mandi, Infront of Bank of India, Patna - 800007</div>`
           : ''
       }
-      <div style="font-size:10px;font-weight:bold;text-transform:uppercase;margin-top:3px;">
+      <div style="font-size:${is58 ? '10px' : '11px'};font-weight:900;text-transform:uppercase;margin-top:3px;">
         ${isKitchen ? '★ KITCHEN ORDER TICKET (KOT) ★' : '★ CUSTOMER TAX INVOICE ★'}
       </div>
-      <div style="font-size:13px;font-weight:bold;margin-top:3px;">${escapeHtml(o.orderNumber)}</div>
-      <div style="font-size:9.5px;color:#222;">${escapeHtml(
+      <div style="font-size:${is58 ? '13px' : '14px'};font-weight:900;margin-top:3px;">${escapeHtml(o.orderNumber)}</div>
+      <div style="font-size:${is58 ? '10px' : '10.5px'};color:#000;font-weight:700;">${escapeHtml(
         new Date(o.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
       )}</div>
     </div>
 
     <div class="table-badge">${escapeHtml(formatLocationBadge(o))}</div>
 
-    <div style="font-size:11px;">
+    <div style="font-size:${is58 ? '11.5px' : '12px'};font-weight:700;">
       <div><strong>Guest:</strong> ${escapeHtml(o.customerName || 'Walk-in Guest')}</div>
       ${
         !isKitchen && o.customerPhone
@@ -481,7 +677,7 @@ export function buildThermalPrintHtml(
 
     ${
       o.notes
-        ? `<div style="border:1px solid #000;padding:4px 5px;margin:5px 0;font-size:11px;"><strong>CHEF NOTE:</strong> ${escapeHtml(
+        ? `<div class="totals-block" style="border:2px solid #000;padding:4px 5px;margin:5px 0;font-size:${is58 ? '11.5px' : '12px'};font-weight:700;white-space:pre-wrap;word-break:break-word;"><strong>CHEF NOTE:</strong> ${escapeHtml(
             o.notes
           )}</div>`
         : ''
@@ -490,7 +686,7 @@ export function buildThermalPrintHtml(
     ${
       !isKitchen
         ? `
-      <div style="font-size:11px;margin-top:4px;">
+      <div class="totals-block" style="font-size:${is58 ? '11px' : '11.5px'};font-weight:700;margin-top:4px;">
         <div class="row"><span>Subtotal</span><span>${formatPaise(subtotalPaise)}</span></div>
         ${
           discountPaise > 0
@@ -506,10 +702,10 @@ export function buildThermalPrintHtml(
             : ''
         }
         <div class="divider"></div>
-        <div class="row bold" style="font-size:13.5px;"><span>GRAND TOTAL</span><span>${formatPaise(
+        <div class="row bold" style="font-size:${is58 ? '13px' : '14px'};"><span>GRAND TOTAL</span><span>${formatPaise(
           o.totalPaise
         )}</span></div>
-        <div class="row" style="font-size:10px;margin-top:3px;">
+        <div class="row" style="font-size:${is58 ? '10.5px' : '11px'};margin-top:3px;">
           <span>Payment:</span>
           <span class="bold">${
             o.paymentStatus === 'PAID'
@@ -519,12 +715,12 @@ export function buildThermalPrintHtml(
         </div>
       </div>
       <div class="divider"></div>
-      <div class="center" style="font-size:9.5px;margin-top:6px;">
+      <div class="center" style="font-size:${is58 ? '10px' : '10.5px'};font-weight:700;margin-top:6px;">
         Thank you for dining with PM Zaika Restaurant!<br/>
         Scan table QR to leave feedback.
       </div>
     `
-        : `<div class="center" style="font-size:10px;margin-top:6px;font-weight:bold;">[ END OF KITCHEN TICKET ]</div>`
+        : `<div class="center" style="font-size:${is58 ? '10px' : '10.5px'};margin-top:6px;font-weight:900;">[ END OF KITCHEN TICKET ]</div>`
     }
   </body>
 </html>`
@@ -534,80 +730,137 @@ export function buildThermalPrintHtml(
  * Zero-popup hidden-iframe thermal print. Never blocked by browser popup blockers
  * and keeps the cashier right in the Orders queue.
  */
-export function printHtmlThermal(html: string): void {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return
-
-  const iframe = document.createElement('iframe')
-  iframe.style.position = 'fixed'
-  iframe.style.right = '0'
-  iframe.style.bottom = '0'
-  iframe.style.width = '0'
-  iframe.style.height = '0'
-  iframe.style.border = '0'
-  iframe.style.opacity = '0'
-  iframe.style.pointerEvents = 'none'
-  iframe.setAttribute('aria-hidden', 'true')
-  document.body.appendChild(iframe)
-
-  let cleaned = false
-  const cleanup = () => {
-    if (cleaned) return
-    cleaned = true
-    try {
-      iframe.parentNode?.removeChild(iframe)
-    } catch {
-      /* ignore */
-    }
-  }
-
-  const safetyTimer = window.setTimeout(cleanup, 60_000)
-
-  const doc = iframe.contentDocument || iframe.contentWindow?.document
-  const win = iframe.contentWindow
-  if (!doc || !win) {
-    cleanup()
-    window.clearTimeout(safetyTimer)
-    return
-  }
-
-  doc.open()
-  doc.write(html)
-  doc.close()
-
-  let printed = false
-  const triggerPrint = () => {
-    if (printed) return
-    printed = true
-    try {
-      win.addEventListener('afterprint', () => {
-        window.clearTimeout(safetyTimer)
-        cleanup()
-      })
-      win.focus()
-      win.print()
-    } catch {
-      window.clearTimeout(safetyTimer)
-      cleanup()
-    }
-  }
-
-  window.setTimeout(triggerPrint, 80)
+export function getDefaultPrinterPrefs(): PrinterPrefs {
+  return DEFAULT_PREFS
 }
 
-export async function smartPrintTicket(
+let printQueueChain: Promise<void> = Promise.resolve()
+
+function enqueuePrintTask<T>(task: () => Promise<T>): Promise<T> {
+  const next = printQueueChain.then(task, task)
+  printQueueChain = next.then(
+    () => undefined,
+    () => undefined
+  )
+  return next
+}
+
+/**
+ * Zero-popup hidden-iframe thermal print. Never blocked by browser popup blockers
+ * and keeps the cashier right in the Orders queue. Returns a Promise that settles
+ * after the print job finishes so queued tickets never collide in Chrome.
+ */
+export function printHtmlThermal(html: string): Promise<void> {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return Promise.resolve()
+  }
+
+  return new Promise<void>((resolve) => {
+    const iframe = document.createElement('iframe')
+    iframe.style.position = 'fixed'
+    iframe.style.right = '0'
+    iframe.style.bottom = '0'
+    iframe.style.width = '0'
+    iframe.style.height = '0'
+    iframe.style.border = '0'
+    iframe.style.opacity = '0'
+    iframe.style.pointerEvents = 'none'
+    iframe.setAttribute('aria-hidden', 'true')
+    document.body.appendChild(iframe)
+
+    let settled = false
+    let mql: MediaQueryList | null = null
+    let mqlHandler: ((e: MediaQueryListEvent) => void) | null = null
+
+    const finish = () => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(safetyTimer)
+      window.clearTimeout(fallbackTriggerTimer)
+      if (mql && mqlHandler) {
+        try {
+          mql.removeEventListener('change', mqlHandler)
+        } catch {
+          /* ignore */
+        }
+      }
+      window.setTimeout(() => {
+        try {
+          iframe.parentNode?.removeChild(iframe)
+        } catch {
+          /* ignore */
+        }
+        resolve()
+      }, 240)
+    }
+
+    const safetyTimer = window.setTimeout(finish, 15_000)
+    let fallbackTriggerTimer = 0
+
+    const doc = iframe.contentDocument || iframe.contentWindow?.document
+    const win = iframe.contentWindow
+    if (!doc || !win) {
+      finish()
+      return
+    }
+
+    let printed = false
+    const triggerPrint = () => {
+      if (printed || settled) return
+      printed = true
+      window.clearTimeout(fallbackTriggerTimer)
+      try {
+        win.addEventListener('afterprint', finish, { once: true })
+        if (typeof win.matchMedia === 'function') {
+          mql = win.matchMedia('print')
+          mqlHandler = (e: MediaQueryListEvent) => {
+            if (!e.matches) finish()
+          }
+          mql.addEventListener('change', mqlHandler)
+        }
+        win.focus()
+        win.print()
+      } catch {
+        finish()
+      }
+    }
+
+    iframe.onload = () => {
+      win.requestAnimationFrame(() => triggerPrint())
+    }
+
+    doc.open()
+    doc.write(html)
+    doc.close()
+
+    // Fallback in case document.close() completed synchronously without firing onload
+    fallbackTriggerTimer = window.setTimeout(triggerPrint, 200)
+  })
+}
+
+async function executeSinglePrint(
   order: PrintableOrder,
   kind: PrintTicketKind,
   prefs: PrinterPrefs,
   usbDevice?: UsbDeviceLike | null
 ): Promise<{ mode: 'usb' | 'browser'; warning?: string }> {
-  if (prefs.preferWebUsb && usbDevice) {
+  const activeUsb =
+    usbDevice !== undefined
+      ? usbDevice
+      : prefs.preferWebUsb
+      ? await getPairedUsbPrinter()
+      : null
+
+  if (prefs.preferWebUsb && activeUsb) {
     try {
       const bytes = generateEscPosTicket(order, kind, prefs.paperWidth)
-      await sendEscPosToUsb(usbDevice, bytes)
+      await sendEscPosToUsb(activeUsb, bytes)
+      // Brief pause after hardware auto-cut before the next queued ticket starts
+      await new Promise((r) => setTimeout(r, 220))
       return { mode: 'usb' }
     } catch (err) {
       const html = buildThermalPrintHtml(order, kind, prefs.paperWidth)
-      printHtmlThermal(html)
+      await printHtmlThermal(html)
       return {
         mode: 'browser',
         warning:
@@ -619,8 +872,101 @@ export async function smartPrintTicket(
   }
 
   const html = buildThermalPrintHtml(order, kind, prefs.paperWidth)
-  printHtmlThermal(html)
+  await printHtmlThermal(html)
   return { mode: 'browser' }
+}
+
+export function smartPrintTicket(
+  order: PrintableOrder,
+  kind: PrintTicketKind,
+  prefs: PrinterPrefs,
+  usbDevice?: UsbDeviceLike | null
+): Promise<{ mode: 'usb' | 'browser'; warning?: string }> {
+  return enqueuePrintTask(() => executeSinglePrint(order, kind, prefs, usbDevice))
+}
+
+export function getTicketKindsForAuto(what: AutoPrintWhat): PrintTicketKind[] {
+  if (what === 'both') return ['kitchen', 'receipt']
+  if (what === 'receipt') return ['receipt']
+  return ['kitchen']
+}
+
+export async function smartPrintOrderAuto(
+  order: PrintableOrder,
+  prefs: PrinterPrefs,
+  usbDevice?: UsbDeviceLike | null
+): Promise<{ printedKinds: PrintTicketKind[]; mode: 'usb' | 'browser'; warning?: string }> {
+  const kinds = getTicketKindsForAuto(prefs.autoPrintWhat)
+  let finalMode: 'usb' | 'browser' = 'browser'
+  let warning: string | undefined
+
+  for (const kind of kinds) {
+    const res = await smartPrintTicket(order, kind, prefs, usbDevice)
+    finalMode = res.mode
+    if (res.warning && !warning) {
+      warning = res.warning
+    }
+  }
+
+  return { printedKinds: kinds, mode: finalMode, warning }
+}
+
+/**
+ * Generates a hardened Windows .bat launcher that opens an isolated Chrome (or Edge fallback)
+ * POS window with `--kiosk-printing`, background-throttling disabled, and autoplay unlocked
+ * so incoming orders announce & print automatically even when minimized.
+ */
+export function buildWindowsKioskBat(dashboardUrl: string): string {
+  let safeUrl = 'https://localhost:3000/dashboard?tab=orders'
+  try {
+    const parsed = new URL(dashboardUrl)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      safeUrl = `${parsed.origin}/dashboard?tab=orders`
+    }
+  } catch {
+    /* keep safe fallback */
+  }
+  const cleanUrl = safeUrl.replace(/[^a-zA-Z0-9:/?&=._-]/g, '')
+  const posFlags =
+    '--kiosk-printing --user-data-dir="%POS_PROFILE%" --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required --no-first-run --new-window "%POS_URL%"'
+
+  return [
+    '@echo off',
+    'title PM Zaika POS Auto-Print Launcher',
+    `set "POS_URL=${cleanUrl}"`,
+    'set "POS_PROFILE=%LOCALAPPDATA%\\PMZaikaPOSChrome"',
+    'if exist "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" (',
+    `  start "" "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" ${posFlags}`,
+    ') else if exist "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" (',
+    `  start "" "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" ${posFlags}`,
+    ') else if exist "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" (',
+    `  start "" "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" ${posFlags}`,
+    ') else if exist "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" (',
+    `  start "" "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" ${posFlags}`,
+    ') else if exist "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" (',
+    `  start "" "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" ${posFlags}`,
+    ') else (',
+    '  echo Google Chrome or Microsoft Edge was not found in standard folders.',
+    '  pause',
+    ')',
+    '',
+  ].join('\r\n')
+}
+
+export function downloadWindowsKioskBat(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const script = buildWindowsKioskBat(window.location.href)
+  const blob = new Blob([script], { type: 'application/x-bat;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'Zaika-AutoPrint-Chrome.bat'
+  document.body.appendChild(a)
+  a.click()
+  window.setTimeout(() => {
+    a.parentNode?.removeChild(a)
+    URL.revokeObjectURL(url)
+  }, 1000)
 }
 
 export function createSampleOrder(): PrintableOrder {

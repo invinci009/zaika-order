@@ -28,28 +28,18 @@ import {
   Sparkles,
   Volume2,
   VolumeX,
-  Usb,
   Receipt,
-  Zap,
-  Copy,
-  SlidersHorizontal,
 } from 'lucide-react'
 import { formatPaise, formatTableDisplay, isParcelLabel } from '@/lib/ordering/rules.mjs'
 import { announceOrderInHindi } from '@/lib/client/speechAnnouncer'
 import {
-  type PrinterPrefs,
   type PrintTicketKind,
   type PrintableOrder,
-  type UsbDeviceLike,
-  loadPrinterPrefs,
-  savePrinterPrefs,
-  isWebUsbSupported,
-  getPairedUsbPrinter,
-  connectUsbPrinter,
   smartPrintTicket,
-  createSampleOrder,
+  smartPrintOrderAuto,
 } from '@/lib/ordering/thermalPrint'
 import { useOrderAnnouncer } from './OrderAnnouncerContext'
+import ThermalPrinterControls from './ThermalPrinterControls'
 
 interface OrderRow {
   id: string
@@ -188,44 +178,10 @@ export default function OrdersTab({
   const [payRef, setPayRef] = useState('')
   const [payKind, setPayKind] = useState<'collection' | 'refund'>('collection')
 
-  // Thermal Printer State (80mm / 58mm, hidden-iframe + optional WebUSB ESC/POS)
-  const [printerPrefs, setPrinterPrefs] = useState<PrinterPrefs>({
-    paperWidth: '80mm',
-    autoPrintKotOnAccept: false,
-    preferWebUsb: false,
-  })
-  const [usbSupported, setUsbSupported] = useState(false)
-  const [usbDevice, setUsbDevice] = useState<UsbDeviceLike | null>(null)
+  // Thermal Printer Setup UI State (prefs & USB shared via OrderAnnouncerContext)
   const [printerPanelOpen, setPrinterPanelOpen] = useState(false)
   const [printStatus, setPrintStatus] = useState<{ ok: boolean; text: string } | null>(null)
   const [printingKey, setPrintingKey] = useState<string | null>(null)
-  const [kioskCopied, setKioskCopied] = useState(false)
-
-  useEffect(() => {
-    let active = true
-    Promise.resolve().then(() => {
-      if (!active) return
-      setPrinterPrefs(loadPrinterPrefs())
-      const supported = isWebUsbSupported()
-      setUsbSupported(supported)
-      if (supported) {
-        getPairedUsbPrinter().then((dev) => {
-          if (active && dev) setUsbDevice(dev)
-        })
-      }
-    })
-    return () => {
-      active = false
-    }
-  }, [])
-
-  const updatePrinterPrefs = useCallback((patch: Partial<PrinterPrefs>) => {
-    setPrinterPrefs((prev) => {
-      const next = { ...prev, ...patch }
-      savePrinterPrefs(next)
-      return next
-    })
-  }, [])
 
   const showPrintNotice = useCallback((ok: boolean, text: string) => {
     setPrintStatus({ ok, text })
@@ -235,7 +191,15 @@ export default function OrdersTab({
   }, [])
 
   // Notification message & live arrivals
-  const { isVoiceEnabled, toggleVoice, announceOrderDirectly, activeOrders, refreshActiveOrders } = useOrderAnnouncer()
+  const {
+    isVoiceEnabled,
+    toggleVoice,
+    announceOrderDirectly,
+    activeOrders,
+    refreshActiveOrders,
+    printerPrefs,
+    usbDevice,
+  } = useOrderAnnouncer()
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const prevIds = useRef<Set<string>>(new Set())
   const newOrderIdsRef = useRef<Set<string>>(new Set())
@@ -287,15 +251,7 @@ export default function OrdersTab({
             if (fresh.length > 0) {
               fresh.forEach((o) => {
                 newOrderIdsRef.current.add(o.id)
-                announceOrderDirectly({
-                  id: o.id,
-                  orderNumber: o.orderNumber,
-                  tableLabel: o.tableLabel,
-                  orderType: o.orderType,
-                  totalPaise: o.totalPaise,
-                  fulfilment: o.fulfilment,
-                  items: o.items,
-                })
+                announceOrderDirectly(o)
               })
               setJustArrivedCount(fresh.length)
               setTimeout(() => {
@@ -437,7 +393,7 @@ export default function OrdersTab({
         body: JSON.stringify({ id: tableId, state: nextState }),
       })
       onRefresh()
-    } catch {}
+    } catch { }
   }
 
   const handlePrintOrder = useCallback(
@@ -461,23 +417,6 @@ export default function OrdersTab({
     [printerPrefs, usbDevice, showPrintNotice]
   )
 
-  const handleConnectUsbPrinter = async () => {
-    try {
-      const dev = await connectUsbPrinter()
-      setUsbDevice(dev)
-      updatePrinterPrefs({ preferWebUsb: true })
-      showPrintNotice(
-        true,
-        `USB printer paired: ${dev.productName || `Device ${dev.vendorId.toString(16)}`}`
-      )
-    } catch (err) {
-      showPrintNotice(
-        false,
-        err instanceof Error ? err.message : 'Could not pair USB printer'
-      )
-    }
-  }
-
   // Quick Inline Status Update from the Order Card (Optimistic & Seamless)
   const doQuickTransition = async (orderId: string, to: string) => {
     const targetOrder = orders.find((o) => o.id === orderId)
@@ -491,8 +430,13 @@ export default function OrdersTab({
         prev ? { ...prev, order: { ...prev.order, fulfilment: to } } : null
       )
     }
-    if (to === 'ACCEPTED' && printerPrefs.autoPrintKotOnAccept && targetOrder) {
-      void handlePrintOrder(targetOrder, 'kitchen')
+    if (to === 'ACCEPTED' && printerPrefs.autoPrintTrigger === 'on_accept' && targetOrder) {
+      void smartPrintOrderAuto(targetOrder, printerPrefs, usbDevice).then((res) => {
+        if (res.warning) showPrintNotice(false, res.warning)
+        else if (res.mode === 'usb') {
+          showPrintNotice(true, `Auto-printed for ${targetOrder.orderNumber} via USB`)
+        }
+      })
     }
     try {
       const res = await fetch(`/api/business/orders/${orderId}/status`, {
@@ -532,8 +476,13 @@ export default function OrdersTab({
     setOrders((prev) =>
       prev.map((o) => (o.id === selectedId ? { ...o, fulfilment: to } : o))
     )
-    if (to === 'ACCEPTED' && printerPrefs.autoPrintKotOnAccept && currentDetailOrder) {
-      void handlePrintOrder(currentDetailOrder, 'kitchen')
+    if (to === 'ACCEPTED' && printerPrefs.autoPrintTrigger === 'on_accept' && currentDetailOrder) {
+      void smartPrintOrderAuto(currentDetailOrder, printerPrefs, usbDevice).then((res) => {
+        if (res.warning) showPrintNotice(false, res.warning)
+        else if (res.mode === 'usb') {
+          showPrintNotice(true, `Auto-printed for ${currentDetailOrder.orderNumber} via USB`)
+        }
+      })
     }
     try {
       const res = await fetch(`/api/business/orders/${selectedId}/status`, {
@@ -574,10 +523,10 @@ export default function OrdersTab({
           tableLabel: isParcelSelection
             ? 'Parcel'
             : selectedTable
-            ? selectedTable.label
-            : editTableId
-            ? null
-            : 'Counter',
+              ? selectedTable.label
+              : editTableId
+                ? null
+                : 'Counter',
           customerName: editCustomerName,
           customerPhone: editCustomerPhone,
           notes: editNotes,
@@ -718,31 +667,32 @@ export default function OrdersTab({
             type="button"
             onClick={() => setPrinterPanelOpen((v) => !v)}
             className={`px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5 ${
-              usbDevice && printerPrefs.preferWebUsb
+              printerPrefs.autoPrintTrigger === 'on_arrive' || (usbDevice && printerPrefs.preferWebUsb)
                 ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25'
-                : printerPrefs.autoPrintKotOnAccept
+                : printerPrefs.autoPrintTrigger === 'on_accept'
                 ? 'bg-amber-500/15 border-amber-500/35 text-amber-300 hover:bg-amber-500/25'
                 : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:text-white'
-            }`}
-            title="Thermal printer settings (80mm/58mm, WebUSB direct print, Auto-KOT)"
+              }`}
+            title="Thermal printer settings (Auto-print on arrival, 80mm/58mm, WebUSB)"
           >
             <Printer className="w-3.5 h-3.5" />
             <span className="text-[11px]">
-              {usbDevice && printerPrefs.preferWebUsb
+              {printerPrefs.autoPrintTrigger === 'on_arrive'
+                ? `Auto-Print ON · ${printerPrefs.paperWidth}`
+                : usbDevice && printerPrefs.preferWebUsb
                 ? `USB · ${printerPrefs.paperWidth}`
-                : printerPrefs.autoPrintKotOnAccept
-                ? `Auto-KOT · ${printerPrefs.paperWidth}`
+                : printerPrefs.autoPrintTrigger === 'on_accept'
+                ? `Auto on Accept · ${printerPrefs.paperWidth}`
                 : `Printer · ${printerPrefs.paperWidth}`}
             </span>
           </button>
           <button
             type="button"
             onClick={() => toggleVoice()}
-            className={`p-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5 ${
-              isVoiceEnabled
-                ? 'bg-amber-500/15 border-amber-500/30 text-amber-300 hover:bg-amber-500/25'
-                : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
-            }`}
+            className={`p-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5 ${isVoiceEnabled
+              ? 'bg-amber-500/15 border-amber-500/30 text-amber-300 hover:bg-amber-500/25'
+              : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
+              }`}
             title={isVoiceEnabled ? 'Order voice announcement enabled (tap to mute)' : 'Order voice muted (tap to enable)'}
           >
             {isVoiceEnabled ? <Volume2 className="w-4 h-4 text-amber-400" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
@@ -768,11 +718,10 @@ export default function OrdersTab({
       {/* Print Feedback Notice */}
       {printStatus && (
         <div
-          className={`px-3.5 py-2.5 rounded-xl text-xs flex items-center justify-between gap-2 border ${
-            printStatus.ok
-              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
-          }`}
+          className={`px-3.5 py-2.5 rounded-xl text-xs flex items-center justify-between gap-2 border ${printStatus.ok
+            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+            : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+            }`}
         >
           <span className="flex items-center gap-2">
             {printStatus.ok ? (
@@ -794,158 +743,11 @@ export default function OrdersTab({
 
       {/* Quick Thermal Printer Setup Bar */}
       {printerPanelOpen && (
-        <div className="p-4 rounded-2xl bg-slate-900/95 border border-slate-700/80 shadow-xl space-y-3 animate-in fade-in duration-150">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
-                <SlidersHorizontal className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  Thermal POS Printer Setup
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                      usbDevice && printerPrefs.preferWebUsb
-                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                        : 'bg-sky-500/15 border-sky-500/30 text-sky-300'
-                    }`}
-                  >
-                    {usbDevice && printerPrefs.preferWebUsb
-                      ? `USB Connected${usbDevice.productName ? ` · ${usbDevice.productName}` : ''}`
-                      : 'Instant 80mm Chrome Print Ready'}
-                  </span>
-                </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Tuned for Helett BillQuick Lite 80mm (auto-cut &amp; zero-popup iframe printing).
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={() => void handlePrintOrder(createSampleOrder(), 'receipt')}
-                className="h-8 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <Printer className="w-3.5 h-3.5 text-emerald-400" />
-                Test Print ({printerPrefs.paperWidth})
-              </button>
-              {usbSupported && (
-                <button
-                  type="button"
-                  onClick={handleConnectUsbPrinter}
-                  className="h-8 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
-                >
-                  <Usb className="w-3.5 h-3.5" />
-                  {usbDevice ? 'Switch USB Printer' : 'Pair Direct USB'}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setPrinterPanelOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
-                aria-label="Close printer settings"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            {/* Paper width selector */}
-            <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1.5">
-              <span className="text-[11px] font-bold text-slate-300 block">Paper Roll Size</span>
-              <div className="grid grid-cols-2 gap-1.5">
-                {(['80mm', '58mm'] as const).map((w) => (
-                  <button
-                    key={w}
-                    type="button"
-                    onClick={() => updatePrinterPrefs({ paperWidth: w })}
-                    className={`h-8 rounded-lg text-xs font-bold border cursor-pointer transition-colors ${
-                      printerPrefs.paperWidth === w
-                        ? 'bg-amber-500/20 border-amber-500 text-amber-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {w === '80mm' ? '80mm (3")' : '58mm (2")'}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Auto-print KOT toggle */}
-            <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3">
-              <div>
-                <span className="text-[11px] font-bold text-slate-200 flex items-center gap-1">
-                  <Zap className="w-3.5 h-3.5 text-amber-400" /> Auto-Print KOT on Accept
-                </span>
-                <p className="text-[10.5px] text-slate-400 mt-0.5">
-                  Automatically print kitchen ticket when you click Accept Order.
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={printerPrefs.autoPrintKotOnAccept}
-                onClick={() =>
-                  updatePrinterPrefs({ autoPrintKotOnAccept: !printerPrefs.autoPrintKotOnAccept })
-                }
-                className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
-                  printerPrefs.autoPrintKotOnAccept ? 'bg-emerald-500' : 'bg-slate-700'
-                }`}
-              >
-                <span
-                  className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
-                    printerPrefs.autoPrintKotOnAccept ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </button>
-            </div>
-
-            {/* Print Mode / Chrome Kiosk tip */}
-            <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 flex flex-col justify-between gap-1.5">
-              {usbDevice ? (
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <span className="text-[11px] font-bold text-slate-200 block">Send Jobs Via</span>
-                    <span className="text-[10px] text-slate-400">
-                      {printerPrefs.preferWebUsb ? 'Direct WebUSB ESC/POS' : 'Chrome 80mm Print Driver'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => updatePrinterPrefs({ preferWebUsb: !printerPrefs.preferWebUsb })}
-                    className="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-amber-300 cursor-pointer shrink-0"
-                  >
-                    Switch
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <span className="text-[11px] font-bold text-slate-200 block">
-                      Zero-Click Chrome Silent Tip
-                    </span>
-                    <span className="text-[10px] text-slate-400">
-                      Use Windows Chrome flag <code className="text-amber-300">--kiosk-printing</code> to skip the dialog.
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText('--kiosk-printing')
-                      setKioskCopied(true)
-                      setTimeout(() => setKioskCopied(false), 2000)
-                    }}
-                    className="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-200 inline-flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <Copy className="w-3 h-3" />
-                    {kioskCopied ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
+        <div className="p-4 rounded-2xl bg-slate-900/95 border border-slate-700/80 shadow-xl animate-in fade-in duration-150">
+          <ThermalPrinterControls
+            onClose={() => setPrinterPanelOpen(false)}
+            onNotice={showPrintNotice}
+          />
         </div>
       )}
 
@@ -1029,11 +831,10 @@ export default function OrdersTab({
             return (
               <div
                 key={o.id}
-                className={`p-4 rounded-2xl bg-slate-900/90 border transition-all flex flex-col justify-between gap-3 shadow-sm hover:shadow-md ${
-                  o.orderType === 'PARCEL' || isParcelLabel(o.tableLabel)
-                    ? 'border-emerald-500/35 hover:border-emerald-400/60'
-                    : 'border-slate-800/90 hover:border-amber-500/30'
-                }`}
+                className={`p-4 rounded-2xl bg-slate-900/90 border transition-all flex flex-col justify-between gap-3 shadow-sm hover:shadow-md ${o.orderType === 'PARCEL' || isParcelLabel(o.tableLabel)
+                  ? 'border-emerald-500/35 hover:border-emerald-400/60'
+                  : 'border-slate-800/90 hover:border-amber-500/30'
+                  }`}
               >
                 {/* Header Row */}
                 <div className="flex items-start justify-between gap-2">
@@ -1085,9 +886,8 @@ export default function OrdersTab({
                       🔊
                     </button>
                     <span
-                      className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold tracking-wider uppercase border shadow-sm ${
-                        STATUS_COLORS[o.fulfilment] || 'bg-slate-800 text-slate-300'
-                      }`}
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold tracking-wider uppercase border shadow-sm ${STATUS_COLORS[o.fulfilment] || 'bg-slate-800 text-slate-300'
+                        }`}
                     >
                       {o.fulfilment}
                     </span>
@@ -1100,11 +900,10 @@ export default function OrdersTab({
                     {formatPaise(o.totalPaise)}
                   </span>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                      o.paymentStatus === 'PAID'
-                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                        : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                    }`}
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${o.paymentStatus === 'PAID'
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                      }`}
                   >
                     {o.paymentStatus} ({formatPaise(o.paidPaise)} paid)
                   </span>
@@ -1295,9 +1094,8 @@ export default function OrdersTab({
                 <h3 className="font-extrabold text-white text-lg">Order Details</h3>
                 {detail?.order && (
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                      STATUS_COLORS[detail.order.fulfilment]
-                    }`}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${STATUS_COLORS[detail.order.fulfilment]
+                      }`}
                   >
                     {detail.order.fulfilment}
                   </span>
@@ -1328,11 +1126,10 @@ export default function OrdersTab({
             {/* Notification alert */}
             {msg && (
               <div
-                className={`p-2.5 rounded-xl text-xs flex gap-2 ${
-                  msg.ok
-                    ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-300'
-                    : 'bg-rose-500/10 border border-rose-500/30 text-rose-300'
-                }`}
+                className={`p-2.5 rounded-xl text-xs flex gap-2 ${msg.ok
+                  ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-300'
+                  : 'bg-rose-500/10 border border-rose-500/30 text-rose-300'
+                  }`}
               >
                 {msg.ok ? (
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -1523,13 +1320,12 @@ export default function OrdersTab({
                           return (
                             <div className="flex items-center gap-1">
                               <span
-                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${
-                                  isOccupied
-                                    ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
-                                    : isCleaning
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${isOccupied
+                                  ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                                  : isCleaning
                                     ? 'bg-sky-500/20 text-sky-400 border border-sky-500/40'
                                     : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
-                                }`}
+                                  }`}
                               >
                                 {isOccupied ? 'Occupied' : isCleaning ? 'Cleaning' : 'Available'}
                               </span>
@@ -1746,22 +1542,20 @@ export default function OrdersTab({
                       <button
                         type="button"
                         onClick={() => setPayKind('collection')}
-                        className={`flex-1 py-1.5 rounded-lg font-bold cursor-pointer transition-colors ${
-                          payKind === 'collection'
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
+                        className={`flex-1 py-1.5 rounded-lg font-bold cursor-pointer transition-colors ${payKind === 'collection'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-800 text-slate-400'
+                          }`}
                       >
                         Collect Payment
                       </button>
                       <button
                         type="button"
                         onClick={() => setPayKind('refund')}
-                        className={`flex-1 py-1.5 rounded-lg font-bold cursor-pointer transition-colors flex items-center justify-center gap-1 ${
-                          payKind === 'refund'
-                            ? 'bg-rose-600 text-white'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
+                        className={`flex-1 py-1.5 rounded-lg font-bold cursor-pointer transition-colors flex items-center justify-center gap-1 ${payKind === 'refund'
+                          ? 'bg-rose-600 text-white'
+                          : 'bg-slate-800 text-slate-400'
+                          }`}
                       >
                         <Undo2 className="w-3 h-3" /> Refund
                       </button>
