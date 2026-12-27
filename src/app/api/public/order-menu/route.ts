@@ -78,7 +78,7 @@ export async function GET(request: NextRequest) {
       getOrderMenuCategories().catch(() => []),
       getOrderMenuItems().catch(() => []),
       getOrderingConfig().catch(() => ({
-        taxRateBps: 500,
+        taxRateBps: 0,
         serviceChargePaise: 0,
         currency: 'INR' as const,
         generalOrderingEnabled: true,
@@ -140,7 +140,7 @@ export async function GET(request: NextRequest) {
           label: t.label,
           state: t.state || 'available',
         })),
-        taxRateBps: ordering.taxRateBps,
+        taxRateBps: 0,
         serviceChargePaise: ordering.serviceChargePaise,
         currency: 'INR',
         categories: categories.filter((c) => c.active).map((c) => ({ id: c.id, name: c.name, position: c.position })),

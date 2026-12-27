@@ -589,7 +589,9 @@ export default function OrderConfirmationPage() {
                 <span>−{formatPaise(order.loyaltyDiscountPaise!)}</span>
               </div>
             )}
-            <div className="flex justify-between text-[#9B92A6]"><span>Tax</span><span className="text-white">{formatPaise(order.taxPaise)}</span></div>
+            {order.taxPaise > 0 && (
+              <div className="flex justify-between text-[#9B92A6]"><span>Tax</span><span className="text-white">{formatPaise(order.taxPaise)}</span></div>
+            )}
             {order.chargePaise > 0 && <div className="flex justify-between text-[#9B92A6]"><span>Charges</span><span className="text-white">{formatPaise(order.chargePaise)}</span></div>}
             <div className="flex justify-between font-extrabold text-lg pt-1"><span className="text-white">Total</span><span className="text-[#f59e0b] font-black">{formatPaise(order.totalPaise)}</span></div>
             <p className="text-[11px] text-[#9B92A6]">Payment: {order.paymentStatus === 'PAID' ? 'Paid' : 'Pay at counter'} • {order.paymentInstructions}</p>

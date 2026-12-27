@@ -610,6 +610,52 @@ describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML
     const digitsOnly = ['1', '10', '11', '2', '3']
     assert.deepEqual([...digitsOnly].sort(compareTableLabels), ['1', '2', '3', '10', '11'])
   })
+
+  it('supports resetting the order number counter to ORD-000001 across Settings UI, API, and Hi-Lo allocator', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const read = (rel) => fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8')
+
+    const orderingSrc = read('src/lib/firebase/ordering.ts')
+    assert.ok(orderingSrc.includes('resetOrderNumberSequence'))
+    assert.ok(orderingSrc.includes('getOrderNumberStatus'))
+    assert.ok(orderingSrc.includes('orderSeqUpdatedAt > sequenceBlock.resetEpoch'))
+    assert.ok(orderingSrc.includes("bumpSyncState('orderSeq')"))
+
+    const routeSrc = read('src/app/api/business/ordering-config/route.ts')
+    assert.ok(routeSrc.includes('reset-order-number'))
+    assert.ok(routeSrc.includes('export async function POST'))
+
+    const settingsSrc = read('src/components/dashboard/SettingsTab.tsx')
+    assert.ok(settingsSrc.includes('Reset Order No. to 001'))
+    assert.ok(settingsSrc.includes('ORD-000001'))
+  })
+
+  it('removes GST everywhere cleanly (0 tax rate on menu, server, and CUSTOMER BILL thermal print)', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const { buildThermalPrintHtml, createSampleOrder } = await import('../src/lib/ordering/thermalPrint.ts')
+    const read = (rel) => fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8')
+
+    const orderingSrc = read('src/lib/firebase/ordering.ts')
+    assert.ok(orderingSrc.includes('taxRateBps: 0'))
+    assert.ok(!orderingSrc.includes('taxRateBps ?? 500'))
+
+    const ordersApiSrc = read('src/app/api/public/orders/route.ts')
+    assert.ok(ordersApiSrc.includes('computeQuote(quoteLines, 0,'))
+    assert.ok(ordersApiSrc.includes('computeQuoteWithDiscounts(quoteLines, 0,'))
+
+    const menuClientSrc = read('src/app/order/[slug]/menu/MenuClient.tsx')
+    assert.ok(menuClientSrc.includes('computeQuoteWithDiscounts(quoteLines, 0, 0'))
+
+    const sample = createSampleOrder()
+    assert.equal(sample.taxPaise, 0)
+    assert.equal(sample.totalPaise, sample.subtotalPaise)
+    const billHtml = buildThermalPrintHtml(sample, 'receipt', '80mm')
+    assert.ok(billHtml.includes('CUSTOMER BILL'))
+    assert.ok(!billHtml.includes('CUSTOMER TAX INVOICE'))
+    assert.ok(!billHtml.includes('<span>GST</span>'))
+  })
 })
 
 

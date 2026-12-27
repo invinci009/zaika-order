@@ -10,6 +10,7 @@ export type SyncScope =
   | 'settings'
   | 'campaigns'
   | 'loyalty'
+  | 'orderSeq'
 
 export interface SyncStateData {
   ordersUpdatedAt: number
@@ -18,6 +19,7 @@ export interface SyncStateData {
   settingsUpdatedAt: number
   campaignsUpdatedAt: number
   loyaltyUpdatedAt: number
+  orderSeqUpdatedAt: number
 }
 
 interface SyncStateRuntime {
@@ -34,6 +36,7 @@ const ZERO_SYNC = (): SyncStateData => ({
   settingsUpdatedAt: 0,
   campaignsUpdatedAt: 0,
   loyaltyUpdatedAt: 0,
+  orderSeqUpdatedAt: 0,
 })
 
 declare global {
@@ -54,6 +57,7 @@ const SCOPE_FIELD: Record<SyncScope, keyof SyncStateData> = {
   settings: 'settingsUpdatedAt',
   campaigns: 'campaignsUpdatedAt',
   loyalty: 'loyaltyUpdatedAt',
+  orderSeq: 'orderSeqUpdatedAt',
 }
 
 function toEpochMs(val: unknown): number {
@@ -98,6 +102,7 @@ export async function getSyncState(): Promise<SyncStateData> {
         settingsUpdatedAt: toEpochMs(data?.settingsUpdatedAt),
         campaignsUpdatedAt: toEpochMs(data?.campaignsUpdatedAt),
         loyaltyUpdatedAt: toEpochMs(data?.loyaltyUpdatedAt),
+        orderSeqUpdatedAt: toEpochMs(data?.orderSeqUpdatedAt),
       }
       runtime.remote = next
       runtime.fetchedAt = Date.now()

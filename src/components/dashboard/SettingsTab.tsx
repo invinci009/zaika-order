@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -15,11 +15,12 @@ import {
   AlertCircle,
   UserCheck,
   Lock,
-  Sparkles,
   Sliders,
   Phone,
   Volume2,
   Play,
+  RotateCcw,
+  Hash,
 } from 'lucide-react'
 import { useOrderAnnouncer } from './OrderAnnouncerContext'
 
@@ -132,6 +133,50 @@ export default function SettingsTab({
   const [isSavingProfile, setIsSavingProfile] = useState(false)
   const [profileSuccess, setProfileSuccess] = useState(false)
   const [profileError, setProfileError] = useState<string | null>(null)
+
+  // Order Number Counter Reset state
+  const [nextOrderNumber, setNextOrderNumber] = useState<string | null>(null)
+  const [confirmingResetSeq, setConfirmingResetSeq] = useState(false)
+  const [isResettingSeq, setIsResettingSeq] = useState(false)
+  const [seqNotice, setSeqNotice] = useState<{ ok: boolean; text: string } | null>(null)
+
+  useEffect(() => {
+    fetch('/api/business/ordering-config', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.orderCounter?.nextOrderNumber) {
+          setNextOrderNumber(d.orderCounter.nextOrderNumber)
+        }
+      })
+      .catch(() => {})
+  }, [])
+
+  const handleResetOrderCounter = async () => {
+    setIsResettingSeq(true)
+    setSeqNotice(null)
+    try {
+      const res = await fetch('/api/business/ordering-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'reset-order-number' }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setSeqNotice({ ok: false, text: data.error || 'Could not reset order counter' })
+      } else {
+        setNextOrderNumber(data.orderCounter?.nextOrderNumber || 'ORD-000001')
+        setConfirmingResetSeq(false)
+        setSeqNotice({
+          ok: true,
+          text: 'Order counter reset! The next order placed will start at ORD-000001.',
+        })
+      }
+    } catch {
+      setSeqNotice({ ok: false, text: 'Network error while resetting order counter' })
+    } finally {
+      setIsResettingSeq(false)
+    }
+  }
 
   // Security / Password state
   const [currentPassword, setCurrentPassword] = useState('')
@@ -499,6 +544,90 @@ export default function SettingsTab({
                 <Play className="w-3.5 h-3.5 fill-current" />
                 <span>{isAnnouncing ? 'Announcing…' : 'Test Voice (आवाज़ टेस्ट)'}</span>
               </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Order Number Reset Card */}
+      {activeSection === 'profile' && (
+        <Card className="border-slate-800 bg-slate-900/60 backdrop-blur-xl">
+          <CardHeader className="pb-4 border-b border-slate-800">
+            <CardTitle className="text-sm font-bold text-white flex items-center justify-between gap-2 flex-wrap">
+              <span className="flex items-center gap-2">
+                <Hash className="w-4 h-4 text-amber-500" />
+                Order Number Sequence (Reset to 001)
+              </span>
+              {nextOrderNumber && (
+                <span className="px-2.5 py-0.5 rounded-lg bg-slate-950 border border-amber-500/30 text-amber-300 font-mono text-xs font-bold">
+                  Next: {nextOrderNumber}
+                </span>
+              )}
+            </CardTitle>
+            <CardDescription className="text-xs text-slate-400">
+              Reset the sequential order counter so the next incoming order starts from{' '}
+              <strong className="text-slate-200">ORD-000001</strong>. Past orders and reports stay untouched.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="pt-5 space-y-3">
+            {seqNotice && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                  seqNotice.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                    : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                }`}
+              >
+                {seqNotice.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <span>{seqNotice.text}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-slate-400">
+                Useful at the start of a new day, month, or after test orders.
+              </div>
+              {!confirmingResetSeq ? (
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setConfirmingResetSeq(true)
+                    setSeqNotice(null)
+                  }}
+                  className="bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 text-xs font-bold h-10 px-4 rounded-xl cursor-pointer inline-flex items-center gap-2 shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Order No. to 001
+                </Button>
+              ) : (
+                <div className="flex items-center gap-2 shrink-0">
+                  <Button
+                    type="button"
+                    onClick={() => setConfirmingResetSeq(false)}
+                    disabled={isResettingSeq}
+                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold h-9 px-3 rounded-xl cursor-pointer"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={handleResetOrderCounter}
+                    disabled={isResettingSeq}
+                    className="bg-gradient-to-r from-amber-600 to-amber-500 hover:brightness-110 text-slate-950 font-black text-xs h-9 px-4 rounded-xl cursor-pointer inline-flex items-center gap-1.5"
+                  >
+                    {isResettingSeq ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    Confirm Reset → ORD-000001
+                  </Button>
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>

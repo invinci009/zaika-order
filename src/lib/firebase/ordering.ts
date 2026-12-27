@@ -335,7 +335,7 @@ export async function getOrderingConfig(): Promise<OrderingConfig> {
     const snap = await getDb().doc('restaurant/ordering').get()
     if (!snap.exists) {
       return {
-        taxRateBps: 500,
+        taxRateBps: 0,
         serviceChargePaise: 0,
         generalOrderingEnabled: true,
         currency: 'INR',
@@ -344,7 +344,7 @@ export async function getOrderingConfig(): Promise<OrderingConfig> {
     }
     const d = snap.data() as Partial<OrderingConfig>
     return {
-      taxRateBps: d.taxRateBps ?? 500,
+      taxRateBps: 0,
       serviceChargePaise: d.serviceChargePaise ?? 0,
       generalOrderingEnabled: d.generalOrderingEnabled ?? true,
       currency: d.currency ?? 'INR',
@@ -946,6 +946,7 @@ export async function getOrdersByPhone(phone: string, limit = 30): Promise<Order
 interface SequenceBlockState {
   currentSeq: number
   maxSeq: number
+  resetEpoch: number
   inFlight: Promise<void> | null
 }
 
@@ -956,13 +957,76 @@ declare global {
 const sequenceBlock: SequenceBlockState = (globalThis.__rp_sequenceBlock ??= {
   currentSeq: 0,
   maxSeq: 0,
+  resetEpoch: 0,
   inFlight: null,
 })
 
 const SEQUENCE_BLOCK_SIZE = 25
 
+/** Inspect current order counter state for admin Settings UI. */
+export async function getOrderNumberStatus(): Promise<{
+  storedSeq: number
+  inMemoryCurrentSeq: number
+  nextOrderNumber: string
+  resetEpoch: number
+}> {
+  const snap = await getDb().doc('counters/orderNumber').get()
+  const storedSeq = (snap.exists ? (snap.data()?.seq as number) : 0) || 0
+  const remoteResetEpoch = (snap.exists ? (snap.data()?.resetEpoch as number) : 0) || 0
+
+  if (remoteResetEpoch > sequenceBlock.resetEpoch) {
+    sequenceBlock.currentSeq = 0
+    sequenceBlock.maxSeq = 0
+    sequenceBlock.resetEpoch = remoteResetEpoch
+  }
+
+  const nextSeq =
+    sequenceBlock.currentSeq < sequenceBlock.maxSeq
+      ? sequenceBlock.currentSeq + 1
+      : storedSeq + 1
+
+  return {
+    storedSeq,
+    inMemoryCurrentSeq: sequenceBlock.currentSeq,
+    nextOrderNumber: `ORD-${String(nextSeq).padStart(6, '0')}`,
+    resetEpoch: remoteResetEpoch,
+  }
+}
+
+/**
+ * Reset the order number counter back to 001 (`ORD-000001` next).
+ * Clears both the Firestore counter and local/cross-instance Hi-Lo block cleanly
+ * without deleting existing order history.
+ */
+export async function resetOrderNumberSequence(
+  actor: { uid: string; email?: string | null }
+): Promise<{ nextOrderNumber: string; resetEpoch: number }> {
+  const db = getDb()
+  const nowMs = Date.now()
+  await db.doc('counters/orderNumber').set({
+    seq: 0,
+    resetEpoch: nowMs,
+    resetBy: actor.email ?? actor.uid,
+    updatedAt: serverNow(),
+  })
+  sequenceBlock.currentSeq = 0
+  sequenceBlock.maxSeq = 0
+  sequenceBlock.resetEpoch = nowMs
+  sequenceBlock.inFlight = null
+  await bumpSyncState('orderSeq').catch(() => {})
+  return { nextOrderNumber: 'ORD-000001', resetEpoch: nowMs }
+}
+
 /** Allocate the next human-readable order number atomically with high-concurrency coalescing. */
 export async function allocateOrderNumber(): Promise<{ seq: number; orderNumber: string }> {
+  // Check cross-instance reset epoch (10s coalesced read on counters/syncState)
+  const sync = await getSyncState().catch(() => null)
+  if (sync && sync.orderSeqUpdatedAt > sequenceBlock.resetEpoch) {
+    sequenceBlock.currentSeq = 0
+    sequenceBlock.maxSeq = 0
+    sequenceBlock.resetEpoch = sync.orderSeqUpdatedAt
+  }
+
   // 1. Fast in-memory reservation if block has capacity (0 Firestore contention)
   if (sequenceBlock.currentSeq < sequenceBlock.maxSeq) {
     sequenceBlock.currentSeq += 1
@@ -980,10 +1044,14 @@ export async function allocateOrderNumber(): Promise<{ seq: number; orderNumber:
             const ref = db.doc('counters/orderNumber')
             const snap = await tx.get(ref)
             const currentBase = ((snap.exists ? (snap.data()?.seq as number) : 0) || 0)
+            const remoteResetEpoch = ((snap.exists ? (snap.data()?.resetEpoch as number) : 0) || 0)
             const nextBase = currentBase + SEQUENCE_BLOCK_SIZE
             tx.set(ref, { seq: nextBase, updatedAt: serverNow() }, { merge: true })
             sequenceBlock.currentSeq = currentBase
             sequenceBlock.maxSeq = nextBase
+            if (remoteResetEpoch > sequenceBlock.resetEpoch) {
+              sequenceBlock.resetEpoch = remoteResetEpoch
+            }
           })
         } catch (err) {
           console.warn('[allocateOrderNumber] High contention fallback:', err)

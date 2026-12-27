@@ -662,7 +662,7 @@ export function buildThermalPrintHtml(
           : ''
       }
       <div style="font-size:${is58 ? '10px' : '11px'};font-weight:900;text-transform:uppercase;margin-top:3px;">
-        ${isKitchen ? '★ KITCHEN ORDER TICKET (KOT) ★' : '★ CUSTOMER TAX INVOICE ★'}
+        ${isKitchen ? '★ KITCHEN ORDER TICKET (KOT) ★' : taxPaise > 0 ? '★ CUSTOMER TAX INVOICE ★' : '★ CUSTOMER BILL ★'}
       </div>
       <div style="font-size:${is58 ? '13px' : '14px'};font-weight:900;margin-top:3px;">${escapeHtml(o.orderNumber)}</div>
       <div style="font-size:${is58 ? '10px' : '10.5px'};color:#000;font-weight:700;">${escapeHtml(
@@ -1000,10 +1000,10 @@ export function createSampleOrder(): PrintableOrder {
       { itemName: 'Butter Naan', quantity: 4, lineTotalPaise: 16000 },
     ],
     subtotalPaise: 50000,
-    taxPaise: 2500,
+    taxPaise: 0,
     chargePaise: 0,
-    totalPaise: 52500,
-    paidPaise: 52500,
+    totalPaise: 50000,
+    paidPaise: 50000,
     paymentStatus: 'PAID',
     createdAt: new Date().toISOString(),
   }

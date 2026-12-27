@@ -82,7 +82,6 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   // Ordering config
-  const [taxPct, setTaxPct] = useState('5')
   const [chargeRs, setChargeRs] = useState('0')
   const [generalOn, setGeneralOn] = useState(true)
   const [cfgSaving, setCfgSaving] = useState(false)
@@ -98,7 +97,6 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
       setCategories(Array.isArray(c) ? c : [])
       setItems(Array.isArray(i) ? i : [])
       if (cfg) {
-        setTaxPct(String((cfg.taxRateBps ?? 500) / 100))
         setChargeRs(String((cfg.serviceChargePaise ?? 0) / 100))
         setGeneralOn(cfg.generalOrderingEnabled ?? true)
       }
@@ -310,7 +308,7 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        taxRateBps: Math.round(parseFloat(taxPct || '0') * 100),
+        taxRateBps: 0,
         serviceChargePaise: Math.round(parseFloat(chargeRs || '0') * 100),
         generalOrderingEnabled: generalOn,
       }),
@@ -348,21 +346,12 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
         </div>
       )}
 
-      {/* Tax & Settings */}
+      {/* Ordering Switches */}
       <Card className="border-slate-800 bg-slate-900/60 shadow-lg">
         <CardHeader className="pb-3">
-          <CardTitle className="text-sm text-white">Tax &amp; Ordering Switches</CardTitle>
+          <CardTitle className="text-sm text-white">Ordering Switches &amp; Charges</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-wrap items-end gap-3">
-          <div className="space-y-1">
-            <Label className="text-xs text-slate-300">GST %</Label>
-            <Input
-              value={taxPct}
-              onChange={(e) => setTaxPct(e.target.value)}
-              inputMode="decimal"
-              className="bg-slate-950/60 border-slate-800 text-white h-10 w-24 text-xs"
-            />
-          </div>
           <div className="space-y-1">
             <Label className="text-xs text-slate-300">Service charge ₹</Label>
             <Input

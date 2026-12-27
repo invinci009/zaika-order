@@ -1529,7 +1529,7 @@ function MainApp({
       redeemPoints && royalPoints >= ROYAL_POINTS_INSTANT_TICKET.pointsCost && subtotalPaise > 0
         ? ROYAL_POINTS_INSTANT_TICKET.discountPaise
         : 0;
-    const serverQuote = computeQuoteWithDiscounts(quoteLines, 500, 0, {
+    const serverQuote = computeQuoteWithDiscounts(quoteLines, 0, 0, {
       couponDiscountPaise,
       loyaltyDiscountPaise: requestedPointsPaise,
     });
@@ -3893,12 +3893,14 @@ function MainApp({
                           <span>−₹{cartSummary.pointsDiscountDisplay}</span>
                         </div>
                       )}
-                      <div className="flex justify-between text-[#8e829c]">
-                        <span>GST (5%)</span>
-                        <span className="font-semibold text-white">
-                          ₹{cartSummary.gstDisplay}
-                        </span>
-                      </div>
+                      {cartSummary.taxPaise > 0 && (
+                        <div className="flex justify-between text-[#8e829c]">
+                          <span>Tax</span>
+                          <span className="font-semibold text-white">
+                            ₹{cartSummary.gstDisplay}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex justify-between text-[15px] font-black text-white pt-2.5 border-t border-[#2b1942]">
                         <span>Grand Total</span>
                         <span className="text-[#f59e0b]">₹{cartSummary.grandTotalDisplay}</span>

@@ -93,7 +93,7 @@ export default function CheckoutPage() {
 
   const [cart, setCart] = useState<CartLine[]>(() => loadCart(slug, tableParam || null))
   const [menu, setMenu] = useState<QuoteItem[]>([])
-  const [taxRateBps, setTaxRateBps] = useState(500)
+  const [taxRateBps, setTaxRateBps] = useState(0)
   const [chargePaise, setChargePaise] = useState(0)
   const initialIsParcel = isParcelLabel(tableParam) || searchParams.get('orderType') === 'PARCEL' || searchParams.get('mode') === 'parcel'
   const [orderType, setOrderType] = useState<'DINE_IN' | 'PARCEL'>(initialIsParcel ? 'PARCEL' : 'DINE_IN')
@@ -222,7 +222,7 @@ export default function CheckoutPage() {
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Checkout unavailable')
         setMenu(data.items || [])
-        setTaxRateBps(data.taxRateBps ?? 500)
+        setTaxRateBps(0)
         setChargePaise(data.serviceChargePaise ?? 0)
         setAvailableTables(data.tables || [])
         let resolvedTable = data.table?.label || tableParam || null
@@ -751,7 +751,9 @@ export default function CheckoutPage() {
                 <span className="text-xs font-black text-emerald-400">−{formatPaise(loyaltyDiscountPaise)}</span>
               </div>
             )}
-            <div className="flex justify-between text-[#9B92A6]"><span>Tax ({(taxRateBps / 100).toFixed(1)}%)</span><span className="text-white">{formatPaise(quoteWithDiscounts.taxPaise)}</span></div>
+            {quoteWithDiscounts.taxPaise > 0 && (
+              <div className="flex justify-between text-[#9B92A6]"><span>Tax ({(taxRateBps / 100).toFixed(1)}%)</span><span className="text-white">{formatPaise(quoteWithDiscounts.taxPaise)}</span></div>
+            )}
             {preview.charge > 0 && <div className="flex justify-between text-[#9B92A6]"><span>Charges</span><span className="text-white">{formatPaise(preview.charge)}</span></div>}
             <div className="flex justify-between items-baseline font-extrabold text-lg pt-1">
               <span className="text-white">Total Payable</span>

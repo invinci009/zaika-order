@@ -232,7 +232,7 @@ export async function POST(request: NextRequest) {
         // 4. Authoritative menu + availability + options validation.
         const [menuItems, ordering] = await Promise.all([
           getOrderMenuItems(),
-          getOrderingConfig().catch(() => ({ taxRateBps: 500, serviceChargePaise: 0 })),
+          getOrderingConfig().catch(() => ({ taxRateBps: 0, serviceChargePaise: 0 })),
         ])
         const menuById = new Map(menuItems.map((m) => [m.id, m]))
         const toSlug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
@@ -294,8 +294,8 @@ export async function POST(request: NextRequest) {
           quoteLines.push({ item: { pricePaise: menuItem.pricePaise }, quantity: line.quantity, selections: flatSelections })
         }
 
-        // 5. Server-side money + coupon + loyalty discount.
-        const baseQuote = computeQuote(quoteLines, ordering.taxRateBps, ordering.serviceChargePaise)
+        // 5. Server-side money + coupon + loyalty discount (GST removed -> 0 tax).
+        const baseQuote = computeQuote(quoteLines, 0, ordering.serviceChargePaise)
 
         // 5a. Server-validated promo coupon code (if supplied).
         let appliedCoupon: { code: string; title: string; discountPaise: number } | null = null
@@ -388,7 +388,7 @@ export async function POST(request: NextRequest) {
           }
         }
 
-        const quote = computeQuoteWithDiscounts(quoteLines, ordering.taxRateBps, ordering.serviceChargePaise, {
+        const quote = computeQuoteWithDiscounts(quoteLines, 0, ordering.serviceChargePaise, {
           couponDiscountPaise: appliedCoupon?.discountPaise ?? 0,
           loyaltyDiscountPaise: redemption?.discountPaise ?? 0,
         })
@@ -494,7 +494,7 @@ export async function POST(request: NextRequest) {
         const { getAdminFirestore } = await import('@/lib/firebase/admin')
         await Promise.all([
           redemption
-            ? bondRedemptionToOrder(redemption.redemptionId, order.id, orderNumber).catch(() => {})
+            ? bondRedemptionToOrder(redemption.redemptionId, order.id, orderNumber).catch(() => { })
             : Promise.resolve(),
           getAdminFirestore()
             .collection('orderEvents')
@@ -508,7 +508,7 @@ export async function POST(request: NextRequest) {
               next: 'RECEIVED',
               createdAt: new Date().toISOString(),
             })
-            .catch(() => {}),
+            .catch(() => { }),
         ])
 
         return NextResponse.json(
@@ -524,36 +524,36 @@ export async function POST(request: NextRequest) {
             accessToken,
             coupon: appliedCoupon
               ? {
-                  code: appliedCoupon.code,
-                  title: appliedCoupon.title,
-                  discountPaise: quote.couponDiscountPaise,
-                }
+                code: appliedCoupon.code,
+                title: appliedCoupon.title,
+                discountPaise: quote.couponDiscountPaise,
+              }
               : null,
             loyalty: redemption
               ? {
-                  pointsUsed: redemption.pointsUsed,
-                  discountPaise: quote.loyaltyDiscountPaise,
-                  rewardName: redemption.reward.name,
-                }
+                pointsUsed: redemption.pointsUsed,
+                discountPaise: quote.loyaltyDiscountPaise,
+                rewardName: redemption.reward.name,
+              }
               : null,
           },
           { status: 201 }
         )
       })()
 
-  const jsonBody = await innerRes.json().catch(() => ({}))
-  return { status: innerRes.status, body: jsonBody }
-}) ()
+      const jsonBody = await innerRes.json().catch(() => ({}))
+      return { status: innerRes.status, body: jsonBody }
+    })()
 
-inFlightOrderCreations.set(input.idempotencyKey, creationPromise)
-try {
-  const response = await creationPromise
-  return NextResponse.json(response.body, { status: response.status })
-} finally {
-  setTimeout(() => inFlightOrderCreations.delete(input.idempotencyKey), 10000)
-}
+    inFlightOrderCreations.set(input.idempotencyKey, creationPromise)
+    try {
+      const response = await creationPromise
+      return NextResponse.json(response.body, { status: response.status })
+    } finally {
+      setTimeout(() => inFlightOrderCreations.delete(input.idempotencyKey), 10000)
+    }
   } catch (error) {
-  console.error('Public order creation error:', error)
-  return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
-}
+    console.error('Public order creation error:', error)
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+  }
 }
