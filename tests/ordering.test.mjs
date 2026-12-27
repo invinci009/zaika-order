@@ -578,6 +578,7 @@ describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML
       loyalty: { rewardName: '50 Royal Points (₹50 OFF)', discountPaise: 5000 },
     }
     const html = buildThermalPrintHtml(sampleDiscountedOrder, 'receipt', '80mm')
+    assert.ok(html.includes("'Verdana'"), 'Thermal print HTML must use crisp sans-serif Verdana POS font')
     assert.ok(html.includes('Coupon (ZAIKA25)'))
     assert.ok(html.includes('-₹137.50'))
     assert.ok(html.includes('50 Royal Points'))
@@ -587,6 +588,27 @@ describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML
     assert.ok(escposText.includes('Coupon (ZAIKA25)'))
     assert.ok(escposText.includes('-Rs.137.50'))
     assert.ok(escposText.includes('-Rs.50.00'))
+  })
+
+  it('sorts dining table labels numerically (1..15) rather than lexicographically', async () => {
+    const { compareTableLabels } = await import('../src/lib/ordering/rules.mjs')
+    const raw = ['Table 01', 'Table 10', 'Table 11', 'Table 12', 'Table 13', 'Table 14', 'Table 15', 'Table 02', 'Table 03', 'VIP']
+    const sorted = [...raw].sort(compareTableLabels)
+    assert.deepEqual(sorted, [
+      'Table 01',
+      'Table 02',
+      'Table 03',
+      'Table 10',
+      'Table 11',
+      'Table 12',
+      'Table 13',
+      'Table 14',
+      'Table 15',
+      'VIP',
+    ])
+
+    const digitsOnly = ['1', '10', '11', '2', '3']
+    assert.deepEqual([...digitsOnly].sort(compareTableLabels), ['1', '2', '3', '10', '11'])
   })
 })
 

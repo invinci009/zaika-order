@@ -630,10 +630,11 @@ export function buildThermalPrintHtml(
         background: #fff;
         color: #000;
         width: ${printableWidth};
-        font-family: 'Courier New', Courier, monospace, system-ui;
+        font-family: 'Verdana', 'Tahoma', 'Segoe UI', Arial, sans-serif;
+        font-variant-numeric: tabular-nums;
         font-size: ${is58 ? '11.5px' : '12px'};
-        font-weight: 700;
-        line-height: 1.32;
+        font-weight: 600;
+        line-height: 1.35;
       }
       body { padding: 1mm 2mm 4mm; }
       .center { text-align: center; }

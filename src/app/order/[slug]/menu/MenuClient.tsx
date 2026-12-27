@@ -26,6 +26,7 @@ import {
   evaluateCoupon,
   ROYAL_POINTS_INSTANT_TICKET,
   computeQuoteWithDiscounts,
+  compareTableLabels,
 } from '@/lib/ordering/rules.mjs';
 import { CANONICAL_MENU_ITEMS } from '@/lib/ordering/canonicalMenu';
 import {
@@ -3125,11 +3126,13 @@ function MainApp({
                 <div className="space-y-2">
                   <div className="grid grid-cols-3 gap-2 max-h-[210px] overflow-y-auto no-scrollbar">
                     {(availableTables.length > 0
-                      ? availableTables.map((t) => ({
-                        label: /^\d+$/.test(t.label) ? `Table ${t.label.padStart(2, '0')}` : t.label,
-                        raw: t.label,
-                        state: t.state || 'available',
-                      }))
+                      ? [...availableTables]
+                          .sort((a, b) => compareTableLabels(a.label, b.label))
+                          .map((t) => ({
+                            label: /^\d+$/.test(t.label) ? `Table ${t.label.padStart(2, '0')}` : t.label,
+                            raw: t.label,
+                            state: t.state || 'available',
+                          }))
                       : TABLES.map((lbl) => ({ label: lbl, raw: lbl, state: 'available' }))
                     ).map((tbl) => {
                       const isOwnActive = activeSession?.tableLabel === tbl.raw || activeSession?.tableLabel === tbl.label;

@@ -38,6 +38,7 @@ import {
   evaluateCoupon,
   ROYAL_POINTS_INSTANT_TICKET,
   computeQuoteWithDiscounts,
+  compareTableLabels,
 } from '@/lib/ordering/rules.mjs'
 import { CheckoutPageSkeleton } from '@/components/ui/SkeletonLoaders'
 import { loadCart, saveCart, clearCart, getActiveOrderSession, saveActiveOrderSession, type CartLine, type ActiveSession } from '@/lib/ordering/cart'
@@ -1225,7 +1226,7 @@ export default function CheckoutPage() {
 
                 <div className="flex flex-wrap gap-2 pt-0.5">
                   {(availableTables.length > 0
-                    ? availableTables
+                    ? [...availableTables].sort((a, b) => compareTableLabels(a.label, b.label))
                     : Array.from({ length: 12 }, (_, idx) => ({
                         id: `tbl-${idx + 1}`,
                         label: `Table ${String(idx + 1).padStart(2, '0')}`,

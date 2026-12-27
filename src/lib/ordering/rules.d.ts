@@ -74,3 +74,4 @@ export declare function outstandingPaise(
 export declare function formatOrderNumber(seq: number): string;
 export declare function isParcelLabel(label?: string | null): boolean;
 export declare function formatTableDisplay(label?: string | null): string;
+export declare function compareTableLabels(a?: string | null, b?: string | null): number;

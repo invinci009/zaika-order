@@ -334,3 +334,23 @@ export function formatTableDisplay(label) {
   return trimmed
 }
 
+/**
+ * Natural numeric comparator for dining table labels so Table 1..Table 15
+ * sort numerically (1, 2, ..., 9, 10, ..., 15) rather than 1, 10, 11, 2.
+ */
+export function compareTableLabels(a, b) {
+  const sA = typeof a === 'string' ? a.trim() : ''
+  const sB = typeof b === 'string' ? b.trim() : ''
+  const mA = sA.match(/^(?:table|t)[-\s#]*(\d+)\b/i) || sA.match(/^(\d+)$/)
+  const mB = sB.match(/^(?:table|t)[-\s#]*(\d+)\b/i) || sB.match(/^(\d+)$/)
+  if (mA && mB) {
+    const diff = Number(mA[1]) - Number(mB[1])
+    if (diff !== 0) return diff
+  } else if (mA) {
+    return -1
+  } else if (mB) {
+    return 1
+  }
+  return sA.localeCompare(sB, undefined, { numeric: true, sensitivity: 'base' })
+}
+

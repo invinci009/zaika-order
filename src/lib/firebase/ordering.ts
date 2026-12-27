@@ -5,6 +5,7 @@ import { getCached, invalidateCache } from '../cache'
 import { bumpSyncState, ensureScopeFresh, getSyncState } from './syncCoordinator'
 import { sendMobileOrderAlarm } from '../server/pushNotifier'
 import { emitOrderStatusChange } from '../server/orderEvents'
+import { compareTableLabels } from '../ordering/rules.mjs'
 
 // ==============================================================================
 // Ordering persistence (Firestore, Admin SDK, server-only).
@@ -111,7 +112,8 @@ export async function getTables(includeInactive = true): Promise<DiningTable[]> 
     invalidateCatalogCache('tables:all')
   }
 
-  return includeInactive ? processed : processed.filter((t) => t.active)
+  const result = includeInactive ? processed : processed.filter((t) => t.active)
+  return [...result].sort((a, b) => compareTableLabels(a.label, b.label))
 }
 
 /** Reset all dining tables to available state. */
