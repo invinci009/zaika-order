@@ -1,6 +1,6 @@
 import { formatPaise, formatTableDisplay, isParcelLabel } from './rules.mjs'
 
-export type ThermalPaperWidth = '80mm' | '58mm'
+export type ThermalPaperWidth = 'auto' | '58mm' | '76mm' | '80mm' | 'a4'
 export type PrintTicketKind = 'kitchen' | 'receipt'
 export type AutoPrintTrigger = 'off' | 'on_arrive' | 'on_accept'
 export type AutoPrintWhat = 'kitchen' | 'receipt' | 'both'
@@ -98,12 +98,13 @@ interface UsbManagerLike {
 }
 
 const PREFS_KEY = 'pmz_thermal_printer_prefs_v1'
+const PREFS_AUTO_MIGRATE_KEY = 'pmz_paper_auto_v2'
 const AUTOPRINTED_KEY = 'pmz_autoprinted_ids_v1'
 const LEADER_KEY = 'pmz_autoprint_leader_v1'
 export const PRINTER_PREFS_EVENT = 'pmz-printer-prefs-change'
 
 const DEFAULT_PREFS: PrinterPrefs = {
-  paperWidth: '80mm',
+  paperWidth: 'auto',
   autoPrintTrigger: 'off',
   autoPrintWhat: 'kitchen',
   autoPrintEnabledAt: 0,
@@ -131,8 +132,13 @@ function normalizePrinterPrefs(parsed: unknown): PrinterPrefs {
   const rawEnabledAt = typeof rec.autoPrintEnabledAt === 'number' && Number.isFinite(rec.autoPrintEnabledAt)
     ? rec.autoPrintEnabledAt
     : 0
+  const rawWidth = rec.paperWidth
+  const paperWidth: ThermalPaperWidth =
+    rawWidth === 'auto' || rawWidth === '58mm' || rawWidth === '76mm' || rawWidth === '80mm' || rawWidth === 'a4'
+      ? rawWidth
+      : 'auto'
   return {
-    paperWidth: rec.paperWidth === '58mm' ? '58mm' : '80mm',
+    paperWidth,
     autoPrintTrigger,
     autoPrintWhat,
     autoPrintEnabledAt:
@@ -148,9 +154,21 @@ export function loadPrinterPrefs(): PrinterPrefs {
   try {
     const raw = window.localStorage.getItem(PREFS_KEY)
     if (!raw) return DEFAULT_PREFS
+    let parsed = JSON.parse(raw)
+    if (!window.localStorage.getItem(PREFS_AUTO_MIGRATE_KEY)) {
+      window.localStorage.setItem(PREFS_AUTO_MIGRATE_KEY, '1')
+      if (parsed && typeof parsed === 'object' && parsed.paperWidth === '80mm') {
+        parsed = { ...parsed, paperWidth: 'auto' }
+        const migratedJson = JSON.stringify(normalizePrinterPrefs(parsed))
+        window.localStorage.setItem(PREFS_KEY, migratedJson)
+        cachedPrefsRaw = migratedJson
+        cachedPrefsSnapshot = normalizePrinterPrefs(parsed)
+        return cachedPrefsSnapshot
+      }
+    }
     if (raw === cachedPrefsRaw) return cachedPrefsSnapshot
     cachedPrefsRaw = raw
-    cachedPrefsSnapshot = normalizePrinterPrefs(JSON.parse(raw))
+    cachedPrefsSnapshot = normalizePrinterPrefs(parsed)
     return cachedPrefsSnapshot
   } catch {
     return DEFAULT_PREFS
@@ -433,7 +451,7 @@ export function generateEscPosTicket(
   kind: PrintTicketKind,
   paperWidth: ThermalPaperWidth = '80mm'
 ): Uint8Array {
-  const cols = paperWidth === '58mm' ? 32 : 48
+  const cols = paperWidth === '58mm' ? 32 : paperWidth === '76mm' ? 42 : 48
   const isKitchen = kind === 'kitchen'
   const out: number[] = []
   const pushStr = (s: string) => {
@@ -563,15 +581,29 @@ export function generateEscPosTicket(
   return new Uint8Array(out)
 }
 
+function resolvePageLayout(paperWidth: ThermalPaperWidth) {
+  if (paperWidth === '58mm') {
+    return { pageSize: '58mm auto', pageMargin: '0', maxWidth: '48mm', is58: true, isA4: false }
+  }
+  if (paperWidth === '76mm') {
+    return { pageSize: '76mm auto', pageMargin: '0', maxWidth: '68mm', is58: false, isA4: false }
+  }
+  if (paperWidth === 'a4') {
+    return { pageSize: 'A4', pageMargin: '12mm', maxWidth: '140mm', is58: false, isA4: true }
+  }
+  if (paperWidth === 'auto') {
+    return { pageSize: 'auto', pageMargin: '0', maxWidth: '72mm', is58: false, isA4: false }
+  }
+  return { pageSize: '80mm auto', pageMargin: '0', maxWidth: '72mm', is58: false, isA4: false }
+}
+
 export function buildThermalPrintHtml(
   o: PrintableOrder,
   kind: PrintTicketKind,
   paperWidth: ThermalPaperWidth = '80mm'
 ): string {
   const isKitchen = kind === 'kitchen'
-  const is58 = paperWidth === '58mm'
-  const pageSize = is58 ? '58mm auto' : '80mm auto'
-  const printableWidth = is58 ? '48mm' : '72mm'
+  const { pageSize, pageMargin, maxWidth, is58, isA4 } = resolvePageLayout(paperWidth)
   const { subtotalPaise, couponDiscountPaise, discountPaise, taxPaise, chargePaise } = resolveTotals(o)
 
   const itemsHtml = (o.items || [])
@@ -593,7 +625,7 @@ export function buildThermalPrintHtml(
           <div style="display:flex;justify-content:space-between;gap:8px;font-weight:700;font-size:${
             isKitchen ? (is58 ? '13px' : '14.5px') : (is58 ? '11.5px' : '12px')
           };">
-            <span style="flex:1;word-break:break-word;">${Number(it.quantity) || 0} &times; ${escapeHtml(
+            <span style="flex:1;min-width:0;word-break:break-word;">${Number(it.quantity) || 0} &times; ${escapeHtml(
               it.itemName
             )}</span>
             ${priceCol}
@@ -608,9 +640,10 @@ export function buildThermalPrintHtml(
 <html>
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${isKitchen ? 'KOT' : 'Receipt'} - ${escapeHtml(o.orderNumber)}</title>
     <style>
-      @page { margin: 0; size: ${pageSize}; }
+      @page { margin: ${pageMargin}; size: ${pageSize}; }
       @media print {
         html, body {
           height: auto !important;
@@ -624,38 +657,57 @@ export function buildThermalPrintHtml(
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
       }
-      html, body {
+      html {
         margin: 0;
         padding: 0;
         background: #fff;
+        width: 100%;
+      }
+      body {
+        margin: 0 auto;
+        padding: ${isA4 ? '8mm 10mm' : '1.5mm 3mm 2mm 1.5mm'};
+        background: #fff;
         color: #000;
-        width: ${printableWidth};
+        width: 100%;
+        max-width: ${maxWidth};
         font-family: 'Verdana', 'Tahoma', 'Segoe UI', Arial, sans-serif;
         font-variant-numeric: tabular-nums;
-        font-size: ${is58 ? '11.5px' : '12px'};
+        font-size: ${is58 ? '11px' : isA4 ? '13px' : '11.5px'};
         font-weight: 600;
         line-height: 1.35;
+        ${isA4 ? 'border: 1.5px solid #000;' : ''}
       }
-      body { padding: 1mm 2mm 4mm; }
       .center { text-align: center; }
-      .divider { border-top: 2px dashed #000; margin: 6px 0; }
+      .divider { border-top: 2px dashed #000; margin: 5px 0; }
       .bold { font-weight: 900; }
       .item-row, .totals-block { break-inside: avoid; page-break-inside: avoid; }
       .table-badge {
         border: 2px solid #000;
-        padding: 4px 6px;
-        margin: 6px 0;
-        font-size: ${isKitchen ? (is58 ? '14px' : '15.5px') : (is58 ? '12.5px' : '13.5px')};
+        padding: 4px 5px;
+        margin: 5px 0;
+        width: 100%;
+        font-size: ${isKitchen ? (is58 ? '12.5px' : '14px') : (is58 ? '11.5px' : '13px')};
         font-weight: 900;
         text-align: center;
-        letter-spacing: 0.6px;
+        letter-spacing: 0.4px;
+        word-break: break-word;
       }
-      .row { display: flex; justify-content: space-between; gap: 6px; margin: 2px 0; }
+      .row { display: flex; justify-content: space-between; gap: 5px; margin: 2px 0; }
+      .row > span:first-child { min-width: 0; word-break: break-word; }
+      .row > span:last-child { white-space: nowrap; flex-shrink: 0; }
+      @media (max-width: 60mm) {
+        body { font-size: 10px; padding: 1.5mm 2.5mm 2mm 1mm; }
+        .table-badge { font-size: 11.5px; padding: 3px 4px; letter-spacing: 0.2px; }
+        h2 { font-size: 12px !important; letter-spacing: 0.2px !important; }
+      }
+      @media (min-width: 120mm) {
+        body { max-width: 140mm; font-size: 13px; padding: 8mm 10mm; border: 1.5px solid #000; }
+      }
     </style>
   </head>
   <body>
     <div class="center">
-      <h2 style="margin:0;font-size:${is58 ? '14px' : '16px'};letter-spacing:0.6px;font-weight:900;">PM ZAIKA RESTAURANT</h2>
+      <h2 style="margin:0;font-size:${is58 ? '12.5px' : '14px'};letter-spacing:0.3px;font-weight:900;">PM ZAIKA RESTAURANT</h2>
       ${
         !isKitchen
           ? `<div style="font-size:${is58 ? '10px' : '10.5px'};color:#000;font-weight:700;margin-top:2px;">Shersha Road, Gur Ki Mandi, Infront of Bank of India, Patna - 800007</div>`
@@ -719,10 +771,10 @@ export function buildThermalPrintHtml(
             : ''
         }
         <div class="divider"></div>
-        <div class="row bold" style="font-size:${is58 ? '13px' : '14px'};"><span>GRAND TOTAL</span><span>${formatPaise(
+        <div class="row bold" style="font-size:${is58 ? '12px' : '13px'};"><span style="white-space:nowrap;">GRAND TOTAL</span><span>${formatPaise(
           o.totalPaise
         )}</span></div>
-        <div class="row" style="font-size:${is58 ? '10.5px' : '11px'};margin-top:3px;">
+        <div class="row" style="font-size:${is58 ? '10px' : '11px'};margin-top:3px;">
           <span>Payment:</span>
           <span class="bold">${
             o.paymentStatus === 'PAID'
@@ -732,13 +784,14 @@ export function buildThermalPrintHtml(
         </div>
       </div>
       <div class="divider"></div>
-      <div class="center" style="font-size:${is58 ? '10px' : '10.5px'};font-weight:700;margin-top:6px;">
+      <div class="center" style="font-size:${is58 ? '9.5px' : '10.5px'};font-weight:700;margin-top:6px;">
         Thank you for dining with PM Zaika Restaurant!<br/>
         Scan table QR to leave feedback.
       </div>
     `
-        : `<div class="center" style="font-size:${is58 ? '10px' : '10.5px'};margin-top:6px;font-weight:900;">[ END OF KITCHEN TICKET ]</div>`
+        : `<div class="center" style="font-size:${is58 ? '9.5px' : '10.5px'};margin-top:6px;font-weight:900;">[ END OF KITCHEN TICKET ]</div>`
     }
+    ${isA4 ? '' : '<div style="padding-top:15mm;text-align:center;font-size:7px;line-height:1;">. . .</div>'}
   </body>
 </html>`
 }

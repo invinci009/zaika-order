@@ -71,6 +71,11 @@ export interface IncomingOrderInfo {
     rewardName?: string | null
     discountPaise?: number
   }
+  coupon?: {
+    code: string
+    title?: string
+    discountPaise: number
+  } | null
   paymentStatus?: string
   fulfilment: string
   createdAt?: string
@@ -592,6 +597,7 @@ export function OrderAnnouncerProvider({ children }: { children: React.ReactNode
       refundedPaise: order.refundedPaise ?? 0,
       paymentStatus: order.paymentStatus || 'UNPAID',
       createdAt: order.createdAt || new Date().toISOString(),
+      coupon: order.coupon,
       loyalty: order.loyalty,
     }
   }, [])

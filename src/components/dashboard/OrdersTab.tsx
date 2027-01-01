@@ -29,17 +29,23 @@ import {
   Volume2,
   VolumeX,
   Receipt,
+  Plus,
 } from 'lucide-react'
 import { formatPaise, formatTableDisplay, isParcelLabel } from '@/lib/ordering/rules.mjs'
 import { announceOrderInHindi } from '@/lib/client/speechAnnouncer'
 import {
   type PrintTicketKind,
   type PrintableOrder,
+  markAutoPrintedOrder,
   smartPrintTicket,
   smartPrintOrderAuto,
 } from '@/lib/ordering/thermalPrint'
 import { useOrderAnnouncer } from './OrderAnnouncerContext'
 import ThermalPrinterControls from './ThermalPrinterControls'
+import ReceptionOrderModal, {
+  type CreatedReceptionOrder,
+  type ReceptionPrintMode,
+} from './ReceptionOrderModal'
 import { DashboardTabSkeleton } from '@/components/ui/SkeletonLoaders'
 
 interface OrderRow {
@@ -188,6 +194,9 @@ export default function OrdersTab({
   const [payMethod, setPayMethod] = useState('CASH')
   const [payRef, setPayRef] = useState('')
   const [payKind, setPayKind] = useState<'collection' | 'refund'>('collection')
+
+  // Reception POS Modal State (walk-in orders without customer phone)
+  const [receptionModalOpen, setReceptionModalOpen] = useState(false)
 
   // Thermal Printer Setup UI State (prefs & USB shared via OrderAnnouncerContext)
   const [printerPanelOpen, setPrinterPanelOpen] = useState(false)
@@ -648,6 +657,66 @@ export default function OrdersTab({
     void handlePrintOrder(detail.order, kind)
   }
 
+  const handleReceptionOrderCreated = useCallback(
+    async (created: CreatedReceptionOrder, printMode: ReceptionPrintMode) => {
+      const createdRow: OrderRow = {
+        ...created,
+        itemCount: (created.items || []).reduce((s, i) => s + (i.quantity || 0), 0),
+      }
+      setOrders((prev) => [createdRow, ...prev.filter((x) => x.id !== created.id)])
+      fetchOrders(true)
+      refreshActiveOrders()
+      onRefresh()
+
+      if (printMode !== 'none') {
+        if (printerPrefs.autoPrintTrigger !== 'off') {
+          markAutoPrintedOrder(created.id)
+        }
+        const printable: PrintableOrder = {
+          id: created.id,
+          orderNumber: created.orderNumber,
+          orderType: created.orderType,
+          tableLabel: created.tableLabel,
+          customerName: created.customerName,
+          customerPhone: created.customerPhone,
+          notes: created.notes,
+          items: created.items,
+          subtotalPaise: created.subtotalPaise,
+          taxPaise: created.taxPaise,
+          chargePaise: created.chargePaise,
+          coupon: created.coupon,
+          loyalty: created.loyalty,
+          totalPaise: created.totalPaise,
+          paidPaise: created.paidPaise,
+          refundedPaise: created.refundedPaise,
+          paymentStatus: created.paymentStatus,
+          createdAt: created.createdAt,
+        }
+        if (printMode === 'both') {
+          await handlePrintOrder(printable, 'kitchen')
+          await handlePrintOrder(printable, 'receipt')
+          showPrintNotice(true, `Order ${created.orderNumber} created & printed KOT + Bill`)
+        } else if (printMode === 'kitchen' || printMode === 'receipt') {
+          await handlePrintOrder(printable, printMode)
+          showPrintNotice(
+            true,
+            `Order ${created.orderNumber} created & printed ${printMode === 'kitchen' ? 'KOT' : 'Bill'}`
+          )
+        }
+      } else {
+        showPrintNotice(true, `Order ${created.orderNumber} created`)
+      }
+    },
+    [
+      fetchOrders,
+      refreshActiveOrders,
+      onRefresh,
+      printerPrefs.autoPrintTrigger,
+      handlePrintOrder,
+      showPrintNotice,
+    ]
+  )
+
   return (
     <div className="space-y-4 animate-in fade-in duration-300">
       {/* Header bar */}
@@ -676,6 +745,15 @@ export default function OrdersTab({
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
+            onClick={() => setReceptionModalOpen(true)}
+            className="px-3 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-yellow-500 hover:brightness-110 text-slate-950 text-xs font-black cursor-pointer transition-all flex items-center gap-1.5 shadow-sm shadow-amber-500/20"
+            title="Take a walk-in, dine-in, or parcel order at reception (no phone needed)"
+          >
+            <Plus className="w-3.5 h-3.5 stroke-[2.6]" />
+            <span>New Order (Reception POS)</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setPrinterPanelOpen((v) => !v)}
             className={`px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5 ${printerPrefs.autoPrintTrigger === 'on_arrive' || (usbDevice && printerPrefs.preferWebUsb)
               ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25'
@@ -683,17 +761,25 @@ export default function OrdersTab({
                 ? 'bg-amber-500/15 border-amber-500/35 text-amber-300 hover:bg-amber-500/25'
                 : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:text-white'
               }`}
-            title="Thermal printer settings (Auto-print on arrival, 80mm/58mm, WebUSB)"
+            title="Thermal printer settings (Auto-print on arrival, Auto/58mm/76mm/80mm/A4, WebUSB)"
           >
             <Printer className="w-3.5 h-3.5" />
             <span className="text-[11px]">
-              {printerPrefs.autoPrintTrigger === 'on_arrive'
-                ? `Auto-Print ON · ${printerPrefs.paperWidth}`
-                : usbDevice && printerPrefs.preferWebUsb
-                  ? `USB · ${printerPrefs.paperWidth}`
+              {(() => {
+                const pw =
+                  printerPrefs.paperWidth === 'auto'
+                    ? 'Auto-Fit'
+                    : printerPrefs.paperWidth === 'a4'
+                    ? 'A4'
+                    : printerPrefs.paperWidth
+                return printerPrefs.autoPrintTrigger === 'on_arrive'
+                  ? `Auto-Print ON · ${pw}`
+                  : usbDevice && printerPrefs.preferWebUsb
+                  ? `USB · ${pw}`
                   : printerPrefs.autoPrintTrigger === 'on_accept'
-                    ? `Auto on Accept · ${printerPrefs.paperWidth}`
-                    : `Printer · ${printerPrefs.paperWidth}`}
+                  ? `Auto on Accept · ${pw}`
+                  : `Printer · ${pw}`
+              })()}
             </span>
           </button>
           <button
@@ -856,6 +942,11 @@ export default function OrdersTab({
                     </div>
                     <div className="text-xs text-slate-300 mt-0.5 flex items-center gap-2 flex-wrap">
                       <span className="font-semibold text-slate-200">{o.customerName}</span>
+                      {!o.customerPhone && (
+                        <span className="px-1.5 py-0.2 rounded bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-semibold">
+                          Walk-in (No Phone)
+                        </span>
+                      )}
                       <span className="text-slate-500">•</span>
                       {o.orderType === 'PARCEL' || isParcelLabel(o.tableLabel) ? (
                         <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold">
@@ -1096,6 +1187,14 @@ export default function OrdersTab({
           })}
         </div>
       )}
+
+      {/* Reception Desk POS Modal (No-Phone Walk-In Order + KOT/Bill Print) */}
+      <ReceptionOrderModal
+        isOpen={receptionModalOpen}
+        onClose={() => setReceptionModalOpen(false)}
+        tables={tables}
+        onCreated={handleReceptionOrderCreated}
+      />
 
       {/* Full Detail & Edit Slide-over Drawer */}
       {selectedId && (

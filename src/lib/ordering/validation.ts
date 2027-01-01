@@ -165,6 +165,22 @@ export const orderCreateSchema = z.object({
 
 // --- Admin ---
 
+export const adminOrderCreateSchema = z.object({
+  orderType: z.enum(['DINE_IN', 'PARCEL']).default('DINE_IN'),
+  tableId: z.string().max(100).nullable().optional(),
+  tableLabel: z.string().max(40).nullable().optional(),
+  customerName: z.string().trim().max(100).optional(),
+  customerPhone: z.string().trim().max(17).optional(),
+  notes: z.string().max(280).optional(),
+  idempotencyKey: z.string().uuid(),
+  couponCode: z.string().trim().max(32).optional(),
+  initialStatus: z.enum(['RECEIVED', 'ACCEPTED', 'PREPARING']).default('ACCEPTED'),
+  markPaid: z.boolean().optional(),
+  paymentMethod: z.enum(['CASH', 'UPI_COUNTER', 'CARD_COUNTER', 'OTHER']).optional(),
+  paymentReference: z.string().max(200).optional(),
+  items: orderLineSchema.array().min(1).max(40),
+})
+
 export const orderStatusPatchSchema = z.object({
   to: z.enum(['ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'CANCELLED']),
   reason: z.string().max(300).optional(),

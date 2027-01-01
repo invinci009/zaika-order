@@ -357,7 +357,7 @@ describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML
     const defaults = getDefaultPrinterPrefs()
     assert.equal(defaults.autoPrintTrigger, 'off')
     assert.equal(defaults.autoPrintWhat, 'kitchen')
-    assert.equal(defaults.paperWidth, '80mm')
+    assert.equal(defaults.paperWidth, 'auto')
 
     const uniqueOrderId = `auto-dedupe-test-${Date.now()}`
     assert.equal(hasAutoPrintedOrder(uniqueOrderId), false)
@@ -655,6 +655,88 @@ describe('thermal POS printing (Helett BillQuick Lite 80mm / 58mm ESC/POS & HTML
     assert.ok(billHtml.includes('CUSTOMER BILL'))
     assert.ok(!billHtml.includes('CUSTOMER TAX INVOICE'))
     assert.ok(!billHtml.includes('<span>GST</span>'))
+  })
+
+  it('supports Reception POS operator ordering without customer phone and immediate KOT/Bill printing', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const { adminOrderCreateSchema } = await import('../src/lib/ordering/validation.ts')
+    const { buildThermalPrintHtml, generateEscPosTicket } = await import('../src/lib/ordering/thermalPrint.ts')
+
+    // 1. Accepts walk-in/table/parcel reception order with blank customerPhone & blank customerName
+    const noPhoneOrder = adminOrderCreateSchema.safeParse({
+      orderType: 'DINE_IN',
+      tableLabel: 'Table 05',
+      customerName: '',
+      customerPhone: '',
+      idempotencyKey: '550e8400-e29b-41d4-a716-446655440001',
+      markPaid: true,
+      paymentMethod: 'CASH',
+      items: [{ itemId: 'veg-sweet-corn', quantity: 2, selections: [] }],
+    })
+    assert.equal(noPhoneOrder.success, true)
+
+    // 2. Prints receipt and KOT cleanly when customerPhone is empty string
+    const walkInSample = {
+      id: 'ord_walkin',
+      orderNumber: 'ORD-000001',
+      orderType: 'DINE_IN',
+      tableLabel: 'Counter',
+      customerName: 'Walk-in Guest',
+      customerPhone: '',
+      items: [{ itemName: 'Chicken Biryani', quantity: 1, lineTotalPaise: 17000 }],
+      subtotalPaise: 17000,
+      taxPaise: 0,
+      chargePaise: 0,
+      totalPaise: 17000,
+      paidPaise: 17000,
+      paymentStatus: 'PAID',
+      createdAt: new Date().toISOString(),
+    }
+    const html = buildThermalPrintHtml(walkInSample, 'receipt', '80mm')
+    assert.ok(html.includes('Walk-in Guest'))
+    assert.ok(!html.includes('<strong>Phone:</strong>'))
+
+    const escpos = new TextDecoder().decode(generateEscPosTicket(walkInSample, 'kitchen', '80mm'))
+    assert.ok(escpos.includes('COUNTER'))
+    assert.ok(escpos.includes('1 x Chicken Biryani'))
+
+    // 3. Verify API route and Dashboard UI wiring
+    const read = (rel) => fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8')
+    const routeSrc = read('src/app/api/business/orders/route.ts')
+    assert.ok(routeSrc.includes('export async function POST'))
+    assert.ok(routeSrc.includes('adminOrderCreateSchema'))
+    assert.ok(routeSrc.includes("'Walk-in Guest'"))
+
+    const modalSrc = read('src/components/dashboard/ReceptionOrderModal.tsx')
+    assert.ok(modalSrc.includes('Print KOT + Bill'))
+    assert.ok(modalSrc.includes('No Phone Needed'))
+
+    const ordersTabSrc = read('src/components/dashboard/OrdersTab.tsx')
+    assert.ok(ordersTabSrc.includes('New Order (Reception POS)'))
+    assert.ok(ordersTabSrc.includes('ReceptionOrderModal'))
+  })
+
+  it('adapts bill and KOT thermal print layout dynamically to any paper size (Auto, 58mm, 76mm, 80mm, A4)', async () => {
+    const { buildThermalPrintHtml, generateEscPosTicket } = await import('../src/lib/ordering/thermalPrint.ts')
+
+    const htmlAuto = buildThermalPrintHtml(sampleOrder, 'receipt', 'auto')
+    assert.ok(htmlAuto.includes('size: auto'))
+    assert.ok(htmlAuto.includes('width: 100%'))
+    assert.ok(htmlAuto.includes('@media (max-width: 60mm)'))
+    assert.ok(htmlAuto.includes('@media (min-width: 120mm)'))
+    assert.ok(htmlAuto.includes('padding-top:15mm'))
+
+    const html76 = buildThermalPrintHtml(sampleOrder, 'receipt', '76mm')
+    assert.ok(html76.includes('size: 76mm auto'))
+    assert.ok(html76.includes('max-width: 68mm'))
+
+    const htmlA4 = buildThermalPrintHtml(sampleOrder, 'receipt', 'a4')
+    assert.ok(htmlA4.includes('size: A4'))
+    assert.ok(htmlA4.includes('max-width: 140mm'))
+
+    const escpos76 = Buffer.from(generateEscPosTicket(sampleOrder, 'receipt', '76mm')).toString('ascii')
+    assert.ok(escpos76.includes('------------------------------------------')) // 42-col rule for 76mm
   })
 })
 

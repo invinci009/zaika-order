@@ -8,7 +8,7 @@ const adminOrderPatchSchema = z.object({
   tableId: z.string().max(100).nullable().optional(),
   tableLabel: z.string().max(40).nullable().optional(),
   customerName: z.string().trim().min(1).max(100).optional(),
-  customerPhone: z.string().trim().min(10).max(17).optional(),
+  customerPhone: z.union([z.literal(''), z.string().trim().min(10).max(17)]).optional(),
   notes: z.string().max(280).optional(),
   fulfilment: z.enum(['RECEIVED', 'ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'CANCELLED']).optional(),
 })

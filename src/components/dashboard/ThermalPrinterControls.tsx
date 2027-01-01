@@ -99,6 +99,9 @@ export default function ThermalPrinterControls({
     }
   }
 
+  const paperLabel = (w: string) =>
+    w === 'auto' ? 'Auto-Fit' : w === 'a4' ? 'A4' : w
+
   const handleTestPrint = async () => {
     const sample = createSampleOrder()
     const res =
@@ -109,9 +112,9 @@ export default function ThermalPrinterControls({
     if (res.warning) {
       reportNotice(false, res.warning)
     } else if (res.mode === 'usb') {
-      reportNotice(true, `Sent test ticket via WebUSB (${printerPrefs.paperWidth})`)
+      reportNotice(true, `Sent test ticket via WebUSB (${paperLabel(printerPrefs.paperWidth)})`)
     } else {
-      reportNotice(true, `Sent test ticket (${printerPrefs.paperWidth})`)
+      reportNotice(true, `Sent test ticket (${paperLabel(printerPrefs.paperWidth)})`)
     }
   }
 
@@ -146,10 +149,10 @@ export default function ThermalPrinterControls({
                 }`}
               >
                 {printerPrefs.autoPrintTrigger === 'on_arrive'
-                  ? `Auto-Print LIVE · ${printerPrefs.paperWidth}`
+                  ? `Auto-Print LIVE · ${paperLabel(printerPrefs.paperWidth)}`
                   : usbDevice && printerPrefs.preferWebUsb
-                  ? `USB · ${printerPrefs.paperWidth}`
-                  : `Helett ${printerPrefs.paperWidth} Ready`}
+                  ? `USB · ${paperLabel(printerPrefs.paperWidth)}`
+                  : `${paperLabel(printerPrefs.paperWidth)} Ready`}
               </span>
             </h3>
             {!compact && (
@@ -178,7 +181,7 @@ export default function ThermalPrinterControls({
             className="h-7 sm:h-8 px-2.5 sm:px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             <Printer className="w-3.5 h-3.5 text-emerald-400" />
-            Test Print ({printerPrefs.paperWidth})
+            Test Print ({paperLabel(printerPrefs.paperWidth)})
           </button>
           {usbSupported && (
             <button
@@ -252,21 +255,32 @@ export default function ThermalPrinterControls({
 
         {/* 2. Ticket Content + Paper Width */}
         <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800 space-y-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-[11px] font-bold text-slate-200">Auto-Print Slip</span>
-            <div className="flex items-center gap-1">
-              {(['80mm', '58mm'] as const).map((w) => (
+            <div className="flex items-center gap-1 flex-wrap">
+              {([
+                { value: 'auto', label: 'Auto' },
+                { value: '58mm', label: '58mm' },
+                { value: '76mm', label: '76mm' },
+                { value: '80mm', label: '80mm' },
+                { value: 'a4', label: 'A4' },
+              ] as const).map((w) => (
                 <button
-                  key={w}
+                  key={w.value}
                   type="button"
-                  onClick={() => updatePrinterPrefs({ paperWidth: w })}
+                  onClick={() => updatePrinterPrefs({ paperWidth: w.value })}
+                  title={
+                    w.value === 'auto'
+                      ? 'Automatically adapts layout to any printer paper size'
+                      : `Format slip for ${w.label} paper`
+                  }
                   className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer transition-colors ${
-                    printerPrefs.paperWidth === w
+                    printerPrefs.paperWidth === w.value
                       ? 'bg-amber-500/20 border-amber-500 text-amber-300'
                       : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
-                  {w}
+                  {w.label}
                 </button>
               ))}
             </div>
